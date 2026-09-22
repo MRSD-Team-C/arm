@@ -15,6 +15,7 @@ Controls:
 
 Usage:
   python red_circle_detector.py
+  python red_circle_detector.py --width 1280 --height 720 --fps 15
   python red_circle_detector.py --min-sat 80 --min-val 50 --min-radius 10
   python red_circle_detector.py --no-gui
 """
@@ -147,9 +148,28 @@ def draw(frame, det, fps):
     cv2.drawMarker(frame, (w // 2, h // 2), (255, 0, 0), cv2.MARKER_CROSS, 20, 1)
 
 
+# Full-FOV (16:9) modes, cheapest last, for when USB 2 bandwidth rejects the requested one.
+FALLBACK_MODES = [(848, 480, 30), (848, 480, 15), (640, 360, 30), (1280, 720, 6), (424, 240, 30)]
+
+
+def start_pipeline(width, height, fps):
+    modes = [(width, height, fps)] + [m for m in FALLBACK_MODES if m != (width, height, fps)]
+    for w, h, f in modes:
+        pipeline = rs.pipeline()
+        config = rs.config()
+        config.enable_stream(rs.stream.color, w, h, rs.format.bgr8, f)
+        config.enable_stream(rs.stream.depth, w, h, rs.format.z16, f)
+        try:
+            return pipeline, pipeline.start(config)
+        except RuntimeError as e:
+            print(f"Mode {w}x{h} @ {f} fps not available: {e}")
+    raise SystemExit("Could not start the camera in any mode. Is it plugged in?")
+
+
 def main():
     p = argparse.ArgumentParser(description="Detect a red circle and report its center, radius and depth")
-    p.add_argument("--width", type=int, default=640)
+    # The D435 color sensor is 16:9; 4:3 modes such as 640x480 crop the sides of the FOV.
+    p.add_argument("--width", type=int, default=848)
     p.add_argument("--height", type=int, default=480)
     p.add_argument("--fps", type=int, default=30)
     p.add_argument("--min-sat", type=int, default=100, help="HSV saturation lower bound")
@@ -163,17 +183,20 @@ def main():
     p.add_argument("--no-gui", action="store_true")
     args = p.parse_args()
 
-    pipeline = rs.pipeline()
-    config = rs.config()
-    config.enable_stream(rs.stream.color, args.width, args.height, rs.format.bgr8, args.fps)
-    config.enable_stream(rs.stream.depth, args.width, args.height, rs.format.z16, args.fps)
-    profile = pipeline.start(config)
+    pipeline, profile = start_pipeline(args.width, args.height, args.fps)
 
     depth_scale = profile.get_device().first_depth_sensor().get_depth_scale()
-    intr = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
+    color_profile = profile.get_stream(rs.stream.color).as_video_stream_profile()
+    intr = color_profile.get_intrinsics()
     align = rs.align(rs.stream.color)
-    print(f"Streaming {args.width}x{args.height} @ {args.fps} fps  "
+    hfov = math.degrees(2 * math.atan(intr.width / (2 * intr.fx)))
+    vfov = math.degrees(2 * math.atan(intr.height / (2 * intr.fy)))
+    print(f"Streaming {intr.width}x{intr.height} @ {color_profile.fps()} fps  FOV {hfov:.1f} x {vfov:.1f} deg  "
           f"fx={intr.fx:.1f} fy={intr.fy:.1f} cx={intr.ppx:.1f} cy={intr.ppy:.1f}")
+
+    if not args.no_gui:
+        cv2.namedWindow("Red circle detector", cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+        cv2.resizeWindow("Red circle detector", intr.width, intr.height)
 
     detector = RedCircleDetector(args.min_sat, args.min_val, args.min_area, args.min_radius,
                                  args.min_circularity, args.consistency_px, args.consistency_frames)
