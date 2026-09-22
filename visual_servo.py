@@ -1,0 +1,149 @@
+"""Real-time visual servoing: keep the SO-101's tip on the red target circle
+as it (or the arm) moves, using the camera->robot calibration from
+calibrate_transform.py.
+
+Loop: detect circle (camera frame) -> transform to robot base frame -> IK,
+warm-started from the previous solution -> send to the arm. If the circle
+is lost or IK doesn't converge, the arm holds its last commanded pose
+instead of jumping anywhere.
+
+Safety:
+  --max-step-deg limits per-tick joint motion (default 2 deg/tick), so a bad
+  detection can only nudge the arm a little before the next frame corrects it.
+  Start with the circle held still and check the arm settles smoothly before
+  moving the circle around.
+
+Controls:
+  q / Esc     quit (torque released on disconnect)
+
+    conda activate lerobot
+    python visual_servo.py
+"""
+
+import argparse
+import json
+import time
+
+import cv2
+import numpy as np
+import pyrealsense2 as rs
+
+from ik_so101 import Chain, ik
+from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
+from red_circle_detector import RedCircleDetector, draw
+
+PORT = "/dev/ttyACM0"
+ROBOT_ID = "my_awesome_follower_arm"
+CALIB_PATH = "camera_robot_calibration.json"
+
+# shoulder_lift/elbow_flex stalled short of target under the default gains
+# (P=16, I=0 -- no integral term to cancel gravity droop). Verified with
+# tune_shoulder_elbow_pid.py that P=30, I=6 tracks smoothly with no oscillation.
+HEAVY_JOINTS_PID = {"shoulder_lift": (30, 6, 32), "elbow_flex": (30, 6, 32)}
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--max-step-deg", type=float, default=2.0,
+                   help="max per-motor joint change per control tick, for safety")
+    p.add_argument("--smoothing", type=float, default=0.3,
+                   help="EMA weight on new target vs. previous (0-1, lower = smoother/slower)")
+    p.add_argument("--max-jump-m", type=float, default=0.08,
+                   help="ignore a new detection if it jumps more than this far from the "
+                        "last accepted target (rejects spurious detections)")
+    args = p.parse_args()
+
+    with open(CALIB_PATH) as f:
+        calib = json.load(f)
+    R, t = np.array(calib["R"]), np.array(calib["t"])
+
+    chain = Chain()
+
+    robot = SO101Follower(SO101FollowerConfig(
+        port=PORT,
+        id=ROBOT_ID,
+        max_relative_target=dict.fromkeys(chain.names, args.max_step_deg),
+    ))
+    robot.connect()
+    with robot.bus.torque_disabled():
+        for motor, (kp, ki, kd) in HEAVY_JOINTS_PID.items():
+            robot.bus.write("P_Coefficient", motor, kp)
+            robot.bus.write("I_Coefficient", motor, ki)
+            robot.bus.write("D_Coefficient", motor, kd)
+
+    pipeline = rs.pipeline()
+    config = rs.config()
+    config.enable_stream(rs.stream.color, 640, 480, rs.format.bgr8, 30)
+    config.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, 30)
+    profile = pipeline.start(config)
+    depth_scale = profile.get_device().first_depth_sensor().get_depth_scale()
+    intr = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
+    align = rs.align(rs.stream.color)
+
+    detector = RedCircleDetector()
+
+    obs = robot.get_observation()
+    q = np.radians([obs[f"{name}.pos"] for name in chain.names])
+    smoothed_target = chain.fk(q)[:3, 3].copy()
+    have_target = False
+
+    print("Tracking. Hold the circle still first and check the arm settles smoothly.")
+    fps, t_prev = 0.0, time.time()
+    try:
+        while True:
+            frames = align.process(pipeline.wait_for_frames(5000))
+            color_frame, depth_frame = frames.get_color_frame(), frames.get_depth_frame()
+            if not color_frame or not depth_frame:
+                continue
+            color = np.asanyarray(color_frame.get_data())
+            depth_m = np.asanyarray(depth_frame.get_data()).astype(np.float32) * depth_scale
+
+            det, _ = detector.detect(color, depth_m, intr)
+
+            now = time.time()
+            fps = 0.9 * fps + 0.1 / max(now - t_prev, 1e-6)
+            t_prev = now
+
+            # Always warm-start from where the arm actually is, not from the last IK
+            # solution -- if the real motion can't keep up with the target (rate
+            # limit, gravity, an obstruction), assuming we already got there makes
+            # each new solve drift further from reality instead of correcting.
+            obs = robot.get_observation()
+            q = np.radians([obs[f"{name}.pos"] for name in chain.names])
+
+            if det is not None and det.confirmed and det.xyz_m is not None:
+                raw_target = R @ np.array(det.xyz_m) + t
+                jump = np.linalg.norm(raw_target - smoothed_target) if have_target else 0.0
+                if not have_target or jump <= args.max_jump_m:
+                    smoothed_target = (
+                        args.smoothing * raw_target + (1 - args.smoothing) * smoothed_target
+                        if have_target else raw_target
+                    )
+                    have_target = True
+
+                    q_target, converged, error = ik(chain, smoothed_target, q0=q, restarts=1)
+                    print(f"circle=({det.u:.0f}, {det.v:.0f}) px  "
+                          f"target={smoothed_target.round(3)}  converged={converged}")
+                    if converged:
+                        action = {f"{name}.pos": float(np.degrees(v)) for name, v in zip(chain.names, q_target)}
+                        robot.send_action(action)
+                    else:
+                        print(f"IK did not converge (error={error:.3f} m) -- holding position")
+                else:
+                    print(f"detection jumped {jump:.3f} m -- ignoring as spurious")
+
+            draw(color, det, fps)
+            cv2.putText(color, f"tracking target: {smoothed_target.round(3)}", (10, 85),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
+            cv2.imshow("Visual servo", color)
+            key = cv2.waitKey(1) & 0xFF
+            if key in (ord("q"), 27):
+                break
+    finally:
+        pipeline.stop()
+        cv2.destroyAllWindows()
+        robot.disconnect()
+
+
+if __name__ == "__main__":
+    main()
