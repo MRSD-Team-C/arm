@@ -27,8 +27,8 @@ import time
 
 import cv2
 import numpy as np
-import pyrealsense2 as rs
 
+from so101.camera_config import DETECTOR_KWARGS, start_camera
 from so101.ik import Chain, ik
 from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 from so101.red_circle_detector import RedCircleDetector, draw
@@ -53,6 +53,9 @@ def main():
     p.add_argument("--max-jump-m", type=float, default=0.08,
                    help="ignore a new detection if it jumps more than this far from the "
                         "last accepted target (rejects spurious detections)")
+    p.add_argument("--jump-accept-frames", type=int, default=5,
+                   help="accept a jumped target anyway after this many consecutive rejections "
+                        "(the target really moved, not a one-frame depth glitch)")
     args = p.parse_args()
 
     with open(CALIB_PATH) as f:
@@ -73,21 +76,15 @@ def main():
             robot.bus.write("I_Coefficient", motor, ki)
             robot.bus.write("D_Coefficient", motor, kd)
 
-    pipeline = rs.pipeline()
-    config = rs.config()
-    config.enable_stream(rs.stream.color, 640, 480, rs.format.bgr8, 30)
-    config.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, 30)
-    profile = pipeline.start(config)
-    depth_scale = profile.get_device().first_depth_sensor().get_depth_scale()
-    intr = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
-    align = rs.align(rs.stream.color)
+    pipeline, align, intr, depth_scale = start_camera()
 
-    detector = RedCircleDetector()
+    detector = RedCircleDetector(**DETECTOR_KWARGS)
 
     obs = robot.get_observation()
     q = np.radians([obs[f"{name}.pos"] for name in chain.names])
     smoothed_target = chain.fk(q)[:3, 3].copy()
     have_target = False
+    rejected = 0  # consecutive frames rejected by the jump gate
 
     print("Tracking. Hold the circle still first and check the arm settles smoothly.")
     fps, t_prev = 0.0, time.time()
@@ -116,16 +113,23 @@ def main():
             if det is not None and det.confirmed and det.xyz_m is not None:
                 raw_target = R @ np.array(det.xyz_m) + t
                 jump = np.linalg.norm(raw_target - smoothed_target) if have_target else 0.0
+                if jump > args.max_jump_m:
+                    rejected += 1
+                    if rejected >= args.jump_accept_frames:
+                        # Persistently far away: the target really moved, re-seed on it.
+                        print(f"detection jumped {jump:.3f} m for {rejected} frames -- accepting new target")
+                        have_target = False
                 if not have_target or jump <= args.max_jump_m:
                     smoothed_target = (
                         args.smoothing * raw_target + (1 - args.smoothing) * smoothed_target
                         if have_target else raw_target
                     )
                     have_target = True
+                    rejected = 0
 
                     q_target, converged, error = ik(chain, smoothed_target, q0=q, restarts=1)
-                    print(f"circle=({det.u:.0f}, {det.v:.0f}) px  "
-                          f"target={smoothed_target.round(3)}  converged={converged}")
+                    tip = chain.fk(q)[:3, 3]
+                    print(f"target={smoothed_target.round(3)}  tip={tip.round(3)}  converged={converged}")
                     if converged:
                         action = {f"{name}.pos": float(np.degrees(v)) for name, v in zip(chain.names, q_target)}
                         robot.send_action(action)
@@ -133,6 +137,12 @@ def main():
                         print(f"IK did not converge (error={error:.3f} m) -- holding position")
                 else:
                     print(f"detection jumped {jump:.3f} m -- ignoring as spurious")
+            else:
+                # Target lost: the detector re-confirms it over several frames when it
+                # comes back, so take its new position directly instead of gating it
+                # against a stale one (which would reject it forever if it moved).
+                have_target = False
+                rejected = 0
 
             draw(color, det, fps)
             cv2.putText(color, f"tracking target: {smoothed_target.round(3)}", (10, 85),
