@@ -2,19 +2,35 @@
 as it (or the arm) moves, using the camera->robot calibration from
 calibrate_transform.py.
 
-Loop: detect circle (camera frame) -> transform to robot base frame -> IK,
-warm-started from the previous solution -> send to the arm. If the circle
-is lost or IK doesn't converge, the arm holds its last commanded pose
+Loop: detect circle (camera frame) -> transform to robot base frame -> plan a
+wall-safe joint path to it (so101.wall_collision) -> step the arm along that
+path. If the circle is lost or no safe path is found, the arm holds its pose
 instead of jumping anywhere; if that lasts --home-after-s (default 3 s), it
-returns to the saved home pose and waits there for the target.
+returns to the saved home pose (along a wall-safe path) and waits there.
+
+Wall avoidance: the target sits on a flat wall facing the camera, and the wall
+may move. The wall plane is re-fit from the depth image every frame
+(so101.wall_collision.WallTracker: acquired through the target on the first
+detection, then tracked near its last position, with the arm's own points
+masked out), and every motion is planned so that no link comes within
+--clearance of it -- the IK has several arm configurations for the same tip
+position, and a straight move between two of them can swing the elbow or
+forearm through the wall. When the wall moves, the rest of the current path is
+re-checked against it and replanned if no longer safe; if the wall comes into
+the arm's clearance, the arm backs away along the wall normal. The tip is
+aimed --standoff in front of the target, not onto it. Nothing moves while
+there is no wall estimate.
 
 Safety:
-  --max-step-deg limits per-tick joint motion (default 2 deg/tick), so a bad
-  detection can only nudge the arm a little before the next frame corrects it.
+  --max-step-deg limits how far along the planned path the command advances
+  per tick (default 2 deg/tick); all joints move together, so the arm stays on
+  the collision-checked path. The command only advances while the arm keeps
+  up with it (within --max-lag-deg).
   Start with the circle held still and check the arm settles smoothly before
   moving the circle around.
 
 Controls:
+  w           drop the wall estimate and re-acquire it on the next detection
   q / Esc     quit (torque released on disconnect)
 
     conda activate lerobot
@@ -30,10 +46,12 @@ import cv2
 import numpy as np
 
 from so101.camera_config import DETECTOR_KWARGS, start_camera
-from so101.ik import Chain, ik
+from so101.ik import Chain
 from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 from so101.red_circle_detector import RedCircleDetector, draw
-from real.home_pose import move_to_home
+from so101.wall_collision import (DEFAULT_RETREAT, ArmCollisionModel, WallTracker, arm_skeleton,
+                                  densify, depth_to_points, plan_to_joints, plan_to_target)
+from real.home_pose import load_home, move_to_home
 
 PORT = "/dev/ttyACM0"
 ROBOT_ID = "my_awesome_follower_arm"
@@ -49,7 +67,18 @@ HEAVY_JOINTS_PID = {"shoulder_lift": (30, 6, 32), "elbow_flex": (30, 6, 32)}
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--max-step-deg", type=float, default=2.0,
-                   help="max per-motor joint change per control tick, for safety")
+                   help="max per-motor joint change per control tick along the planned path")
+    p.add_argument("--max-lag-deg", type=float, default=5.0,
+                   help="pause advancing along the path while any joint is further than "
+                        "this behind the last command")
+    p.add_argument("--clearance", type=float, default=0.03,
+                   help="min distance (m) between the arm body and the wall; the last "
+                        "5 cm of the gripper only needs --standoff / 2")
+    p.add_argument("--standoff", type=float, default=0.01,
+                   help="aim the tip this far (m) in front of the target, along the wall normal; "
+                        "the arm backs off if the wall comes within half of it")
+    p.add_argument("--replan-m", type=float, default=0.01,
+                   help="replan mid-path when the target has moved more than this (m)")
     p.add_argument("--smoothing", type=float, default=0.3,
                    help="EMA weight on new target vs. previous (0-1, lower = smoother/slower)")
     p.add_argument("--max-jump-m", type=float, default=0.08,
@@ -72,7 +101,11 @@ def main():
     robot = SO101Follower(SO101FollowerConfig(
         port=PORT,
         id=ROBOT_ID,
-        max_relative_target=dict.fromkeys(chain.names, args.max_step_deg),
+        # Hard guard only: the path already limits each tick to max_step_deg, but the
+        # driver clips relative to the *measured* position, and a joint sagging a
+        # degree or two under gravity would get clipped short and bend the arm off
+        # the checked path. Leave room for the lag the path executor tolerates.
+        max_relative_target=dict.fromkeys(chain.names, args.max_step_deg + args.max_lag_deg),
     ))
     robot.connect()
     with robot.bus.torque_disabled():
@@ -82,6 +115,8 @@ def main():
             robot.bus.write("D_Coefficient", motor, kd)
 
     move_to_home(robot, step_deg=args.max_step_deg)
+    home = load_home()
+    q_home = np.radians([home[f"{name}.pos"] for name in chain.names]) if home else None
 
     pipeline, align, intr, depth_scale = start_camera()
 
@@ -92,8 +127,20 @@ def main():
     smoothed_target = chain.fk(q)[:3, 3].copy()
     have_target = False
     rejected = 0  # consecutive frames rejected by the jump gate
-    last_tracked = time.time()  # last time a converged IK solution was sent
+    last_tracked = time.time()  # last time a wall-safe path was following the target
     at_home = True  # already at home: don't re-home until tracking resumes
+    tracker = WallTracker(R, t)
+    model = None  # ArmCollisionModel for tracker.wall, None while there is no wall estimate
+    # Path being executed: dict(path=[q, ...] densified, i=next index to send,
+    # purpose="target" | "home" | "escape", goal=tip target (None when homing),
+    # q_goal=final joints, kind=str).
+    plan = None
+    step = np.radians(args.max_step_deg)
+    rng = np.random.default_rng(0)
+
+    def new_plan(p, purpose, goal):
+        return dict(path=densify(p["waypoints"], step), i=1, purpose=purpose, goal=goal,
+                    q_goal=p["q_goal"], kind=p["kind"])
 
     print("Tracking. Hold the circle still first and check the arm settles smoothly.")
     fps, t_prev = 0.0, time.time()
@@ -107,19 +154,37 @@ def main():
             depth_m = np.asanyarray(depth_frame.get_data()).astype(np.float32) * depth_scale
 
             det, _ = detector.detect(color, depth_m, intr)
+            seen = det is not None and det.confirmed and det.xyz_m is not None
 
             now = time.time()
             fps = 0.9 * fps + 0.1 / max(now - t_prev, 1e-6)
             t_prev = now
 
-            # Always warm-start from where the arm actually is, not from the last IK
-            # solution -- if the real motion can't keep up with the target (rate
-            # limit, gravity, an obstruction), assuming we already got there makes
-            # each new solve drift further from reality instead of correcting.
+            # Always plan from where the arm actually is, not from the last command --
+            # if the real motion can't keep up with the target (rate limit, gravity, an
+            # obstruction), assuming we already got there makes each new plan drift
+            # further from reality, and the collision check would be of the wrong path.
             obs = robot.get_observation()
             q = np.radians([obs[f"{name}.pos"] for name in chain.names])
 
-            if det is not None and det.confirmed and det.xyz_m is not None:
+            # --- wall: re-fit every frame; re-check the running path when it moves
+            wall = tracker.update(depth_to_points(depth_m, intr), det.xyz_m if seen else None,
+                                  arm_skeleton(chain, q)[0])
+            if wall is None:
+                if model is not None:
+                    print("lost the wall -- holding until the target re-acquires it")
+                model, plan = None, None
+            elif model is None or model.wall is not wall:
+                if model is None:
+                    print(f"wall acquired: {wall}")
+                model = ArmCollisionModel(chain, wall, clearance=args.clearance,
+                                          tip_clearance=args.standoff / 2)
+                if plan is not None and not model.check_path([q] + plan["path"][plan["i"]:]):
+                    print(f"wall moved ({wall}) -- current path no longer safe, replanning")
+                    plan = None
+
+            # --- target
+            if seen:
                 raw_target = R @ np.array(det.xyz_m) + t
                 jump = np.linalg.norm(raw_target - smoothed_target) if have_target else 0.0
                 if jump > args.max_jump_m:
@@ -136,15 +201,29 @@ def main():
                     have_target = True
                     rejected = 0
 
-                    q_target, converged, error = ik(chain, smoothed_target, q0=q, restarts=1)
-                    tip = chain.fk(q)[:3, 3]
-                    print(f"target={smoothed_target.round(3)}  tip={tip.round(3)}  converged={converged}")
-                    if converged:
-                        action = {f"{name}.pos": float(np.degrees(v)) for name, v in zip(chain.names, q_target)}
-                        robot.send_action(action)
-                        last_tracked, at_home = time.time(), False
-                    else:
-                        print(f"IK did not converge (error={error:.3f} m) -- holding position")
+                    if model is not None:
+                        goal = wall.project(smoothed_target) + args.standoff * wall.n
+                        tracking = plan is not None and plan["purpose"] == "target"
+                        done = tracking and plan["i"] >= len(plan["path"])
+                        moved = np.linalg.norm(goal - plan["goal"]) if tracking else np.inf
+                        if moved > (0.003 if done else args.replan_m):
+                            new = plan_to_target(chain, model, q, goal, q_home=q_home,
+                                                 q_prev_goal=plan["q_goal"] if tracking else None,
+                                                 rng=rng)
+                            if new is None:
+                                print(f"no wall-safe path to {goal.round(3)} -- "
+                                      + ("finishing the previous path" if tracking else "holding"))
+                            else:
+                                plan = new_plan(new, "target", goal)
+                                if new["kind"] != "direct":
+                                    print(f"planned {new['kind']} path ({len(plan['path'])} steps) "
+                                          "to avoid the wall")
+                                last_tracked, at_home = time.time(), False
+                        elif tracking:
+                            last_tracked, at_home = time.time(), False
+                        tip = chain.fk(q)[:3, 3]
+                        print(f"target={goal.round(3)}  tip={tip.round(3)}  "
+                              f"wall dist={wall.distance(tip):+.3f}")
                 else:
                     print(f"detection jumped {jump:.3f} m -- ignoring as spurious")
             else:
@@ -153,20 +232,61 @@ def main():
                 # against a stale one (which would reject it forever if it moved).
                 have_target = False
                 rejected = 0
+                if plan is not None and plan["purpose"] == "target":
+                    plan = None  # hold where we are; replan from here when it comes back
 
-            if not at_home and time.time() - last_tracked > args.home_after_s:
+            # --- the wall came into the arm's clearance and nothing is moving it out
+            # (no path, or the current one already finished): back off along the normal
+            idle = plan is None or plan["i"] >= len(plan["path"])
+            if model is not None and idle and model.violation(q) > 0:
+                tip = chain.fk(q)[:3, 3]
+                new = plan_to_target(chain, model, q, tip + DEFAULT_RETREAT * wall.n, rng=rng)
+                if new is None:
+                    print("WARNING: arm is within the wall clearance and no way back was found")
+                else:
+                    print("the wall moved into the arm's clearance -- backing away")
+                    plan = new_plan(new, "escape", tip + DEFAULT_RETREAT * wall.n)
+
+            if (not at_home and (plan is None or plan["purpose"] != "home")
+                    and time.time() - last_tracked > args.home_after_s):
                 print(f"no tracked target for {args.home_after_s:.0f} s -- returning to home pose")
-                move_to_home(robot, step_deg=args.max_step_deg)
-                at_home, have_target, rejected = True, False, 0
-                t_prev = time.time()
+                new = (plan_to_joints(chain, model, q, q_home)
+                       if q_home is not None and model is not None else None)
+                if new is None:
+                    print("no wall-safe path home (or no wall estimate) -- holding")
+                    last_tracked = time.time()  # retry after another home_after_s
+                else:
+                    plan = new_plan(new, "home", None)
+                    have_target, rejected = False, 0
+
+            # --- step along the planned path, all joints together. Wait (resend the last
+            # command) while the arm lags behind, so it can't fall off the checked path,
+            # and don't send anything while this frame's wall fit failed (stale wall).
+            if plan is not None and tracker.misses == 0:
+                i = plan["i"]
+                if i < len(plan["path"]) and np.max(np.abs(q - plan["path"][i - 1])) <= np.radians(args.max_lag_deg):
+                    plan["i"] = i = i + 1
+                q_cmd = plan["path"][min(i, len(plan["path"])) - 1]
+                robot.send_action({f"{name}.pos": float(np.degrees(v)) for name, v in zip(chain.names, q_cmd)})
+                if plan["purpose"] == "home" and plan["i"] >= len(plan["path"]):
+                    print("at home pose")
+                    plan, at_home = None, True
 
             draw(color, det, fps)
             cv2.putText(color, f"tracking target: {smoothed_target.round(3)}", (10, 85),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
+            status = "wall: none (needs the target to acquire)" if wall is None else (
+                f"wall n={wall.n.round(2)} d={-wall.distance(np.zeros(3)):.3f}  "
+                f"path: {plan['purpose'] + '/' + plan['kind'] if plan else 'hold'}")
+            cv2.putText(color, status, (10, 110),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
             cv2.imshow("Visual servo", color)
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
                 break
+            if key == ord("w"):
+                print("dropping the wall estimate -- re-acquiring on the next detection")
+                tracker.reset()
     finally:
         pipeline.stop()
         cv2.destroyAllWindows()

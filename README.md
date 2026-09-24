@@ -109,14 +109,33 @@ example a misread circle). Recollect in that case.
 
 ```
 python -m real.visual_servo [--max-step-deg 2] [--smoothing 0.3] [--max-jump-m 0.08]
+                            [--clearance 0.03] [--standoff 0.01]
 ```
 
 Each loop iteration: detect the circle → apply (R, t) to get the base-frame
-position → run IK, starting from the previous solution → send the joint
-targets. If the circle is lost or IK fails, the arm holds its last pose.
+position → plan a wall-safe joint path to it → step the arm along that path.
+If the circle is lost or no safe path exists, the arm holds its last pose.
+
+Wall avoidance (`so101/wall_collision.py`): the target is on a flat wall, and
+a straight joint move between two IK solutions can swing the elbow or forearm
+through it. The wall may move, so its plane is re-fit from the depth image
+every frame (~4 ms): acquired with RANSAC through the target on the first
+detection, then tracked within 5 cm of its last position (no target needed),
+with the arm's own points masked out using FK. Each plan tries several IK
+solutions and several path shapes (direct, back away from the wall first,
+detour via home) and executes the cheapest one whose densely sampled arm
+skeleton stays `--clearance` away from the wall (the last 5 cm of the gripper
+needs only `--standoff / 2`). When the wall moves, the rest of the running
+path is re-checked and replanned if unsafe; if the wall pushes into the arm's
+clearance, the arm backs away along the wall normal. The tip is aimed
+`--standoff` in front of the target. Press `w` to drop the wall estimate and
+re-acquire it. Self-test without hardware: `python -m so101.wall_collision`.
+
 Safety measures:
 
-- `--max-step-deg` limits how far each joint can move per tick.
+- `--max-step-deg` limits how far the command advances along the planned path
+  per tick, with all joints moving together so the arm stays on the checked
+  path; it pauses while the arm lags more than `--max-lag-deg` behind.
 - `--max-jump-m` rejects detections that jump too far from the last target.
 - `--smoothing` applies an EMA filter to the target.
 
