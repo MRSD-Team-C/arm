@@ -71,7 +71,11 @@ mounted **above the arm looking down**, and a red circular target.
 python -m tools.realsense_viewer          # camera works, depth looks sane
 python -m so101.red_circle_detector       # red circle detected reliably (m = show HSV mask for tuning)
 python -m real.print_current_pose         # arm connects; joint angles + FK tip position look right
+python -m real.save_home_pose             # save the current arm pose as the home pose (calibration/home_pose.json)
 ```
+
+`visual_servo`, `test_ik_real` and `test_path_planning_real` first step the arm
+to the saved home pose, so every run starts from the same configuration.
 
 Optional: `python -m real.test_ik_real 0.20 0.0 0.15` moves the arm slowly to
 a single IK target to confirm IK matches the real arm.

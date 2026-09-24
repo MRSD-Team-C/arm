@@ -5,7 +5,8 @@ calibrate_transform.py.
 Loop: detect circle (camera frame) -> transform to robot base frame -> IK,
 warm-started from the previous solution -> send to the arm. If the circle
 is lost or IK doesn't converge, the arm holds its last commanded pose
-instead of jumping anywhere.
+instead of jumping anywhere; if that lasts --home-after-s (default 3 s), it
+returns to the saved home pose and waits there for the target.
 
 Safety:
   --max-step-deg limits per-tick joint motion (default 2 deg/tick), so a bad
@@ -32,6 +33,7 @@ from so101.camera_config import DETECTOR_KWARGS, start_camera
 from so101.ik import Chain, ik
 from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 from so101.red_circle_detector import RedCircleDetector, draw
+from real.home_pose import move_to_home
 
 PORT = "/dev/ttyACM0"
 ROBOT_ID = "my_awesome_follower_arm"
@@ -56,6 +58,9 @@ def main():
     p.add_argument("--jump-accept-frames", type=int, default=5,
                    help="accept a jumped target anyway after this many consecutive rejections "
                         "(the target really moved, not a one-frame depth glitch)")
+    p.add_argument("--home-after-s", type=float, default=3.0,
+                   help="return to the home pose after this long without a tracked target "
+                        "(target lost or IK not converging)")
     args = p.parse_args()
 
     with open(CALIB_PATH) as f:
@@ -76,6 +81,8 @@ def main():
             robot.bus.write("I_Coefficient", motor, ki)
             robot.bus.write("D_Coefficient", motor, kd)
 
+    move_to_home(robot, step_deg=args.max_step_deg)
+
     pipeline, align, intr, depth_scale = start_camera()
 
     detector = RedCircleDetector(**DETECTOR_KWARGS)
@@ -85,6 +92,8 @@ def main():
     smoothed_target = chain.fk(q)[:3, 3].copy()
     have_target = False
     rejected = 0  # consecutive frames rejected by the jump gate
+    last_tracked = time.time()  # last time a converged IK solution was sent
+    at_home = True  # already at home: don't re-home until tracking resumes
 
     print("Tracking. Hold the circle still first and check the arm settles smoothly.")
     fps, t_prev = 0.0, time.time()
@@ -133,6 +142,7 @@ def main():
                     if converged:
                         action = {f"{name}.pos": float(np.degrees(v)) for name, v in zip(chain.names, q_target)}
                         robot.send_action(action)
+                        last_tracked, at_home = time.time(), False
                     else:
                         print(f"IK did not converge (error={error:.3f} m) -- holding position")
                 else:
@@ -143,6 +153,12 @@ def main():
                 # against a stale one (which would reject it forever if it moved).
                 have_target = False
                 rejected = 0
+
+            if not at_home and time.time() - last_tracked > args.home_after_s:
+                print(f"no tracked target for {args.home_after_s:.0f} s -- returning to home pose")
+                move_to_home(robot, step_deg=args.max_step_deg)
+                at_home, have_target, rejected = True, False, 0
+                t_prev = time.time()
 
             draw(color, det, fps)
             cv2.putText(color, f"tracking target: {smoothed_target.round(3)}", (10, 85),
