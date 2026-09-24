@@ -8,7 +8,7 @@ and nothing here is a permanent change (gains reset to config defaults on
 the next normal connect() unless you bake them into the config).
 
     conda activate lerobot
-    python tune_shoulder_elbow_pid.py --p 24 --i 6
+    python -m tools.tune_shoulder_elbow_pid --p 24 --i 6
 """
 
 import argparse

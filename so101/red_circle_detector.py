@@ -14,10 +14,10 @@ Controls:
   q / Esc     quit
 
 Usage:
-  python red_circle_detector.py
-  python red_circle_detector.py --width 1280 --height 720 --fps 15
-  python red_circle_detector.py --min-sat 80 --min-val 50 --min-radius 10
-  python red_circle_detector.py --no-gui
+  python -m so101.red_circle_detector
+  python -m so101.red_circle_detector --width 1280 --height 720 --fps 15
+  python -m so101.red_circle_detector --min-sat 80 --min-val 50 --min-radius 10
+  python -m so101.red_circle_detector --no-gui
 """
 
 import argparse

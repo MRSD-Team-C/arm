@@ -5,9 +5,9 @@ SO-101's closed gripper to reach it.
 
 Requires: pip install mujoco (>= 2.3 for mujoco.viewer)
 
-    python test_path_planning.py                  # one trial, viewer
-    python test_path_planning.py --trials 5        # repeat with fresh random points
-    python test_path_planning.py --no-viewer       # headless pass/fail
+    python -m sim.test_path_planning                  # one trial, viewer
+    python -m sim.test_path_planning --trials 5        # repeat with fresh random points
+    python -m sim.test_path_planning --no-viewer       # headless pass/fail
 """
 
 import argparse
@@ -18,11 +18,11 @@ import mujoco
 import mujoco.viewer
 import numpy as np
 
-from ik_so101 import Chain
-from path_planning import plan_touch
+from so101.ik import Chain
+from so101.path_planning import plan_touch
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-SCENE = os.path.join(HERE, "scene_inverted.xml")
+MODELS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")
+SCENE = os.path.join(MODELS, "scene_inverted.xml")
 
 # Compact "folded" reference pose -- same constant as web_ik_control.py's
 # FOLDED_POSE. Starting from qpos=0 is already self-colliding (arm fully
@@ -103,7 +103,7 @@ def run_trial(model, data, chain, actuator_ids, gripper_actuator, tip_site,
                           for n in chain.names]]
     for _ in range(SAMPLE_RETRIES):
         target = sample_interior_point(bounds, rng)  # world frame (matches the walls/marker)
-        target_base = base_mat.T @ (target - base_pos)  # ik_so101.Chain works in the base's own frame
+        target_base = base_mat.T @ (target - base_pos)  # so101.ik.Chain works in the base's own frame
         result = plan_touch(chain, q_start, target_base)
         if result["converged"]:
             break
@@ -173,7 +173,7 @@ def main():
         data.qpos[model.jnt_qposadr[jid]] = angle
     mujoco.mj_forward(model, data)
 
-    # ik_so101.Chain solves in the arm base's own local frame, but sampled
+    # so101.ik.Chain solves in the arm base's own local frame, but sampled
     # targets/walls are read in world coordinates -- convert between them
     # using the base body's world pose (a 180deg flip + z-offset here). The
     # base has no joint of its own, so this pose is fixed and only needs

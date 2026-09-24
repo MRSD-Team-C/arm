@@ -1,17 +1,17 @@
-"""Drive the SO-101 MuJoCo model to a target position using ik_so101.py.
+"""Drive the SO-101 MuJoCo model to a target position using so101/ik.py.
 
 Requires: pip install mujoco
 
-    python mujoco_ik_demo.py                     # viewer, default target
-    python mujoco_ik_demo.py 0.20 0.05 0.15       # viewer, custom target (x y z, metres, base frame)
-    python mujoco_ik_demo.py 0.20 0.05 0.15 --no-viewer
-    python mujoco_ik_demo.py 0.20 0.05 0.15 --scene inverted   # arm hanging from an overhead mount
+    python -m sim.mujoco_ik_demo                     # viewer, default target
+    python -m sim.mujoco_ik_demo 0.20 0.05 0.15       # viewer, custom target (x y z, metres, base frame)
+    python -m sim.mujoco_ik_demo 0.20 0.05 0.15 --no-viewer
+    python -m sim.mujoco_ik_demo 0.20 0.05 0.15 --scene inverted   # arm hanging from an overhead mount
 
 The x/y/z target is always in the arm's own base frame, so the same IK
 solution applies regardless of which scene (table-mounted or inverted) is
 loaded -- only the base's placement in the world differs between scenes.
 
-The IK solution is computed once (from ik_so101.Chain/ik, matched against the
+The IK solution is computed once (from so101.ik.Chain/ik, matched against the
 URDF used to derive scene.xml) and sent as a position-actuator setpoint; the
 built-in PD position actuators then drive the simulated joints to it.
 """
@@ -24,12 +24,12 @@ import mujoco
 import mujoco.viewer
 import numpy as np
 
-from ik_so101 import Chain, JOINT_NAMES, ik
+from so101.ik import Chain, JOINT_NAMES, ik
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+MODELS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")
 SCENES = {
-    "table": os.path.join(HERE, "scene.xml"),
-    "inverted": os.path.join(HERE, "scene_inverted.xml"),
+    "table": os.path.join(MODELS, "scene.xml"),
+    "inverted": os.path.join(MODELS, "scene_inverted.xml"),
 }
 DEFAULT_TARGET = (0.20, 0.05, 0.15)
 

@@ -10,9 +10,9 @@ Controls:
   q / Esc     quit
 
 Usage:
-  python realsense_viewer.py
-  python realsense_viewer.py --width 1280 --height 720 --fps 30
-  python realsense_viewer.py --no-depth
+  python -m tools.realsense_viewer
+  python -m tools.realsense_viewer --width 1280 --height 720 --fps 30
+  python -m tools.realsense_viewer --no-depth
 """
 
 import argparse

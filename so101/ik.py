@@ -5,8 +5,8 @@ chain base_link -> gripper_frame_link, and solves IK with damped least squares.
 
 Only numpy is required.
 
-    python ik_so101.py                       # run the self-test
-    python ik_so101.py 0.20 0.0 0.15         # solve for a target position
+    python -m so101.ik                       # run the self-test
+    python -m so101.ik 0.20 0.0 0.15         # solve for a target position
 
 Note on DOF: the arm has 5 revolute joints (shoulder_pan, shoulder_lift,
 elbow_flex, wrist_flex, wrist_roll), so it cannot reach an arbitrary 6-DOF
@@ -21,7 +21,7 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 
-URDF = os.path.join(os.path.dirname(os.path.abspath(__file__)), "so101_new_calib.urdf")
+URDF = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models", "so101_new_calib.urdf")
 
 BASE_LINK = "base_link"
 TIP_LINK = "gripper_frame_link"
@@ -294,7 +294,7 @@ def main(argv):
         return 0 if ok else 1
 
     if argv:
-        print("usage: python ik_so101.py [x y z]", file=sys.stderr)
+        print("usage: python -m so101.ik [x y z]", file=sys.stderr)
         return 2
 
     return 0 if _self_test(chain) else 1

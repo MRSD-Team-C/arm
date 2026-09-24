@@ -5,15 +5,17 @@ Uses Kabsch/Umeyama: finds rotation R and translation t minimizing
 sum ||robot_xyz - (R @ cam_xyz + t)||^2 over all captured points.
 
     conda activate lerobot
-    python calibrate_transform.py
+    python -m real.calibrate_transform
 """
 
 import json
+import os
 
 import numpy as np
 
-IN_PATH = "calibration_points.json"
-OUT_PATH = "camera_robot_calibration.json"
+CALIB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "calibration")
+IN_PATH = os.path.join(CALIB_DIR, "calibration_points.json")
+OUT_PATH = os.path.join(CALIB_DIR, "camera_robot_calibration.json")
 
 
 def kabsch(A, B):

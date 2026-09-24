@@ -1,67 +1,129 @@
-# SO-101 IK + MuJoCo Simulation
+# SO-101 Arm: IK, Simulation, and Visual Servoing
 
-Inverse kinematics and a live web-based control panel for the SO-101 robot arm,
-simulated in MuJoCo. Includes a second, ceiling-mounted ("inverted") scene
-variant with fake test walls for probing contact forces around the arm.
+IK, MuJoCo simulation, and a real-arm pipeline (hand-eye calibration → visual
+servoing) for the SO-101 robot arm.
 
-## Contents
-
-- `ik_so101.py` -- Standalone inverse kinematics solver. Parses `so101_new_calib.urdf`
-  to build a forward-kinematics chain and geometric Jacobian, then solves
-  position/pose targets with damped least-squares (with random restarts and
-  joint-limit clamping). No ROS/PyBullet dependency, just `numpy`.
-  Run `python ik_so101.py` for a self-test, or `python ik_so101.py x y z` to
-  solve a single target.
-- `mujoco_ik_demo.py` -- CLI demo that solves IK for a target position and drives
-  the MuJoCo model to it, with an optional live viewer (`--scene table|inverted`).
-- `web_ik_control.py` -- Live web control panel: X/Y/Z + roll/pitch/yaw sliders
-  drive IK in real time against a running MuJoCo viewer, plus live servo-load
-  and wall-contact-force readouts (see below). Requires `mujoco` and `flask`.
-
-### Robot description files
-
-- `so101_new_calib.urdf` / `so101_new_calib.xml` -- URDF and MJCF for the
-  SO-101, table-mounted (base sitting at the world origin). Generated via
-  [onshape-to-robot](https://github.com/Rhoban/onshape-to-robot); joint zero
-  is calibrated to the middle of each joint's range.
-- `so101_inverted.xml` -- Same robot, remounted overhead (base at
-  `pos="0 0 0.5" quat="0 1 0 0"`, i.e. flipped 180 deg about X) so the arm
-  hangs down instead of sitting on a table.
-- `joints_properties.xml` -- Shared motor/joint parameter defaults (STS3215
-  servos), included by the MJCF files.
-- `scene.xml` -- Full MuJoCo scene: table-mounted arm, floor, and 5 fake test
-  walls (front/left/right/above/below) sized to sit within the arm's sampled
-  reachable workspace.
-- `scene_inverted.xml` -- Full MuJoCo scene: overhead-mounted arm (via
-  `so101_inverted.xml`), a visual mount bracket, and the same 5 fake walls
-  repositioned for this scene's (different) reachable workspace.
-- `assets/` -- STL meshes referenced by the URDF/MJCF files above.
-
-## Running the web control panel
+## 1. Layout
 
 ```
-pip install mujoco flask numpy
-python web_ik_control.py                    # table-mounted arm
-python web_ik_control.py --scene inverted   # ceiling-mounted, hanging arm
+so101/        Core library: IK solver, path planning, red-circle detector
+models/       URDF / MJCF robot models, MuJoCo scenes, STL meshes
+calibration/  Camera↔robot calibration data, LeRobot motor calibration backups
+sim/          MuJoCo simulation scripts
+real/         Real-arm scripts (calibration, visual servoing, IK tests)
+tools/        Camera viewer and motor diagnostics / PID tuning
 ```
 
-Then open `http://127.0.0.1:5000`. A MuJoCo viewer window opens separately.
+Run every script **as a module from the repo root**, e.g.
+`python -m sim.web_ik_control`. Running a script directly by file path
+(`python sim/web_ik_control.py`) fails because Python can't find the `so101`
+package.
 
-- X/Y/Z/orientation sliders solve IK (base frame) and drive the arm live.
-- A toggle restricts `shoulder_pan`'s range to a chosen min/max in degrees.
-- The inverted scene starts folded into a compact, collision-free rest pose
-  instead of the extended default (found by minimizing reach from the base
-  while rejecting any self-colliding configuration).
-- "Servo load" bars show each actuator's live torque as a % of its max
-  (`data.actuator_force` vs. `forcerange`).
-- "Wall contact force" bars show live contact force (N) between the arm and
-  each of the 5 fake walls (`mj_contactForce`), for testing how the arm
-  applies force at different points in its workspace.
+## 2. Background: LeRobot and the SO-101
 
-## Notes
+[LeRobot](https://github.com/huggingface/lerobot) is Hugging Face's
+open-source robotics library. It provides hardware drivers, teleoperation,
+dataset recording, and policy training for low-cost arms. The **SO-101** is
+one of these arms. It has 5 arm joints plus a gripper, and each joint is a
+Feetech STS3215 serial-bus servo. It ships as a *leader* arm, which you move
+by hand, and a *follower* arm, which copies the leader's motion.
 
-- The SO-101 has 5 joints (`shoulder_pan`, `shoulder_lift`, `elbow_flex`,
-  `wrist_flex`, `wrist_roll`), so it's kinematically redundant for a 3-DOF
-  position target and generally cannot hit an arbitrary 6-DOF pose -- the
-  IK solver's `mode="pose"` tracks orientation only in a least-squares sense.
-- The gripper jaw joint is independent of the IK chain and driven directly.
+This repo uses LeRobot only as the follower's driver
+(`lerobot.robots.so_follower.SO101Follower`). It reads joint angles, sends
+joint targets, and writes motor registers such as PID gains. Kinematics,
+planning, and vision are all implemented here.
+
+Kinematics conventions: the model is `models/so101_new_calib.urdf`, which was
+generated with onshape-to-robot. Each joint's zero is at the middle of its
+range, which matches LeRobot's calibration. The IK solver works in the arm's
+**base frame**, in meters. The 5 arm joints are `shoulder_pan`,
+`shoulder_lift`, `elbow_flex`, `wrist_flex`, and `wrist_roll`. The gripper is
+not part of the IK chain.
+
+## 3. Simulation
+
+Models (`models/`):
+
+- `scene.xml`: table-mounted arm with a floor and 5 test walls
+  (front/left/right/above/below), sized to fit inside the reachable
+  workspace.
+- `scene_inverted.xml`: the same arm mounted overhead (hanging down), with a
+  mount bracket and the 5 walls repositioned for this workspace.
+
+Features:
+
+| Command | What it does |
+|---|---|
+| `python -m so101.ik [x y z]` | IK self-test (random reachable targets), or solve a single target |
+| `python -m sim.mujoco_ik_demo x y z [--scene inverted] [--no-viewer]` | Solve IK and drive the MuJoCo arm to the target |
+| `python -m sim.web_ik_control [--scene inverted]` | Web control panel at `http://127.0.0.1:5000`: live IK sliders, servo load and wall contact-force readouts |
+| `python -m so101.path_planning` | Path-planning self-test (no MuJoCo needed) |
+| `python -m sim.test_path_planning [--trials N] [--no-viewer]` | Pick a random point inside the walls of the inverted scene and move the closed gripper tip there along the planned path |
+
+## 4. Real arm: calibration → visual servoing
+
+Hardware: an SO-101 follower on `/dev/ttyACM0`, an Intel RealSense (D435)
+mounted **above the arm looking down**, and a red circular target.
+
+**Step 0: check the hardware**
+
+```
+python -m tools.realsense_viewer          # camera works, depth looks sane
+python -m so101.red_circle_detector       # red circle detected reliably (m = show HSV mask for tuning)
+python -m real.print_current_pose         # arm connects; joint angles + FK tip position look right
+```
+
+Optional: `python -m real.test_ik_real 0.20 0.0 0.15` moves the arm slowly to
+a single IK target to confirm IK matches the real arm.
+
+**Step 1: collect calibration points**
+
+```
+python -m real.collect_calibration_data
+```
+
+Torque is off during this step, so you move the arm by hand. Put the tip on
+the red circle, wait for a *confirmed* detection, and press `SPACE`/`c`. Each
+capture records the circle's position in the camera frame and the tip's
+position in the base frame (from FK). Move the circle between captures and
+spread the points out in 3D, not all at one height. Collect at least 6–8
+points, preferably 10 or more. Press `q` to save to
+`calibration/calibration_points.json`.
+
+**Step 2: solve the camera → base transform**
+
+```
+python -m real.calibrate_transform
+```
+
+This fits a rigid transform (R, t) with Kabsch and writes it to
+`calibration/camera_robot_calibration.json`. It prints each point's residual.
+If it warns that `max > 2cm`, one of the captures is probably bad (for
+example a misread circle). Recollect in that case.
+
+**Step 3: visual servoing**
+
+```
+python -m real.visual_servo [--max-step-deg 2] [--smoothing 0.3] [--max-jump-m 0.08]
+```
+
+Each loop iteration: detect the circle → apply (R, t) to get the base-frame
+position → run IK, starting from the previous solution → send the joint
+targets. If the circle is lost or IK fails, the arm holds its last pose.
+Safety measures:
+
+- `--max-step-deg` limits how far each joint can move per tick.
+- `--max-jump-m` rejects detections that jump too far from the last target.
+- `--smoothing` applies an EMA filter to the target.
+
+At startup the script raises the PID gains on `shoulder_lift` and
+`elbow_flex` to (30, 6, 32) to counter gravity droop. Hold the circle still
+at first and check that the arm settles smoothly before you move it. Press
+`q` to quit, which also releases torque.
+
+**Troubleshooting (`tools/`)**
+
+- `diagnose_shoulder_lift`: bounded lift stress test that logs load and
+  current, to tell a real stall apart from a communication problem.
+- `tune_shoulder_elbow_pid --p 24 --i 6`: try new gains on the two heavy
+  joints. The change is temporary and resets on the next connect.

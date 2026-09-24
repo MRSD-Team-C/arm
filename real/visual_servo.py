@@ -17,24 +17,26 @@ Controls:
   q / Esc     quit (torque released on disconnect)
 
     conda activate lerobot
-    python visual_servo.py
+    python -m real.visual_servo
 """
 
 import argparse
 import json
+import os
 import time
 
 import cv2
 import numpy as np
 import pyrealsense2 as rs
 
-from ik_so101 import Chain, ik
+from so101.ik import Chain, ik
 from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
-from red_circle_detector import RedCircleDetector, draw
+from so101.red_circle_detector import RedCircleDetector, draw
 
 PORT = "/dev/ttyACM0"
 ROBOT_ID = "my_awesome_follower_arm"
-CALIB_PATH = "camera_robot_calibration.json"
+CALIB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "calibration")
+CALIB_PATH = os.path.join(CALIB_DIR, "camera_robot_calibration.json")
 
 # shoulder_lift/elbow_flex stalled short of target under the default gains
 # (P=16, I=0 -- no integral term to cancel gravity droop). Verified with

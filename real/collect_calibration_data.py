@@ -16,23 +16,25 @@ Controls:
   q / Esc     quit and save
 
     conda activate lerobot
-    python collect_calibration_data.py
+    python -m real.collect_calibration_data
 """
 
 import json
+import os
 import time
 
 import cv2
 import numpy as np
 import pyrealsense2 as rs
 
-from ik_so101 import Chain
+from so101.ik import Chain
 from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
-from red_circle_detector import RedCircleDetector, draw
+from so101.red_circle_detector import RedCircleDetector, draw
 
 PORT = "/dev/ttyACM0"
 ROBOT_ID = "my_awesome_follower_arm"
-OUT_PATH = "calibration_points.json"
+CALIB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "calibration")
+OUT_PATH = os.path.join(CALIB_DIR, "calibration_points.json")
 
 
 def main():

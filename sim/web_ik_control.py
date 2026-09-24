@@ -2,12 +2,12 @@
 
 Opens a MuJoCo viewer window plus a local web page with X/Y/Z position and
 roll/pitch/yaw orientation sliders. Moving a slider solves IK (via
-ik_so101.py) and drives the simulated arm's position actuators in real time.
+so101/ik.py) and drives the simulated arm's position actuators in real time.
 
 Requires: pip install mujoco flask
 
-    python web_ik_control.py
-    python web_ik_control.py --scene inverted   # arm mounted overhead, hanging down
+    python -m sim.web_ik_control
+    python -m sim.web_ik_control --scene inverted   # arm mounted overhead, hanging down
     -> open http://127.0.0.1:5000 in a browser, MuJoCo viewer opens separately
 
 X/Y/Z/orientation sliders are always in the arm's own base frame, so the same
@@ -27,12 +27,12 @@ import mujoco.viewer
 import numpy as np
 from flask import Flask, jsonify, request
 
-from ik_so101 import Chain, rpy_to_matrix, ik
+from so101.ik import Chain, rpy_to_matrix, ik
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+MODELS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")
 SCENES = {
-    "table": os.path.join(HERE, "scene.xml"),
-    "inverted": os.path.join(HERE, "scene_inverted.xml"),
+    "table": os.path.join(MODELS, "scene.xml"),
+    "inverted": os.path.join(MODELS, "scene_inverted.xml"),
 }
 HOST, PORT = "127.0.0.1", 5000
 

@@ -1,14 +1,14 @@
 """Print the SO-101 follower's current joint angles and end-effector position.
 
     conda activate lerobot
-    python print_current_pose.py
+    python -m real.print_current_pose
 """
 
 import numpy as np
 
 from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
-from ik_so101 import Chain
+from so101.ik import Chain
 
 PORT = "/dev/ttyACM0"
 ROBOT_ID = "my_awesome_follower_arm"

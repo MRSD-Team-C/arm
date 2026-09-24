@@ -1,17 +1,17 @@
 """Joint-space path planning for the SO-101 arm.
 
-Built entirely on ik_so101.Chain/ik -- no MuJoCo dependency, same convention
-as ik_so101.py. See test_path_planning.py for the MuJoCo scene, random
+Built entirely on so101.ik.Chain/ik -- no MuJoCo dependency, same convention
+as so101/ik.py. See test_path_planning.py for the MuJoCo scene, random
 target generation, and execution of the planned trajectory.
 
-    python path_planning.py     # run the self-test
+    python -m so101.path_planning     # run the self-test
 """
 
 import sys
 
 import numpy as np
 
-from ik_so101 import Chain, ik
+from so101.ik import Chain, ik
 
 GRIPPER_OPEN = 1.74533
 GRIPPER_CLOSED = -0.17453  # confirmed closed in the viewer

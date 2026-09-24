@@ -1,11 +1,11 @@
 """Minimal real-robot IK test: read the SO-101's current pose, solve IK for
-a target position with ik_so101.py, and step there slowly on the real arm.
+a target position with so101/ik.py, and step there slowly on the real arm.
 
 No path_planning.py / gripper logic involved -- this only exercises the IK
 solver against real hardware.
 
     conda activate lerobot
-    python test_ik_real.py 0.20 0.0 0.15
+    python -m real.test_ik_real 0.20 0.0 0.15
 """
 
 import sys
@@ -15,7 +15,7 @@ import numpy as np
 
 from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
-from ik_so101 import Chain, ik
+from so101.ik import Chain, ik
 
 PORT = "/dev/ttyACM0"
 ROBOT_ID = "my_awesome_follower_arm"
@@ -32,7 +32,7 @@ def _ease(t):
 
 def main():
     if len(sys.argv) != 4:
-        sys.exit("usage: python test_ik_real.py x y z   (meters, base frame)")
+        sys.exit("usage: python -m real.test_ik_real x y z   (meters, base frame)")
     target = np.array([float(a) for a in sys.argv[1:4]])
 
     chain = Chain()
