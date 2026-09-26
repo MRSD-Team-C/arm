@@ -74,8 +74,8 @@ python -m real.print_current_pose         # arm connects; joint angles + FK tip 
 python -m real.save_home_pose             # save the current arm pose as the home pose (calibration/home_pose.json)
 ```
 
-`visual_servo`, `test_ik_real` and `test_path_planning_real` first step the arm
-to the saved home pose, so every run starts from the same configuration.
+`visual_servo` first steps the arm to the saved home pose, so every run
+starts from the same configuration.
 
 Optional: `python -m real.test_ik_real 0.20 0.0 0.15` moves the arm slowly to
 a single IK target to confirm IK matches the real arm.
