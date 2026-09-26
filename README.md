@@ -142,7 +142,9 @@ Safety measures:
 At startup the script raises the PID gains on `shoulder_lift` and
 `elbow_flex` to (30, 6, 32) to counter gravity droop. Hold the circle still
 at first and check that the arm settles smoothly before you move it. Press
-`q` to quit, which also releases torque.
+`Esc` to step the arm straight back to the home pose (not wall-aware) and
+quit, which also releases torque. Ctrl-C in the terminal quits without
+homing.
 
 **Troubleshooting (`tools/`)**
 

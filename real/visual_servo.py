@@ -31,7 +31,8 @@ Safety:
 
 Controls:
   w           drop the wall estimate and re-acquire it on the next detection
-  q / Esc     quit (torque released on disconnect)
+  Esc         step straight back to the home pose (not wall-aware), then quit
+              (torque released on disconnect; Ctrl-C quits without homing)
 
     conda activate lerobot
     python -m real.visual_servo
@@ -282,11 +283,15 @@ def main():
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
             cv2.imshow("Visual servo", color)
             key = cv2.waitKey(1) & 0xFF
-            if key in (ord("q"), 27):
+            if key == 27:  # Esc
                 break
             if key == ord("w"):
                 print("dropping the wall estimate -- re-acquiring on the next detection")
                 tracker.reset()
+
+        # Esc: step straight back to the saved home pose (not wall-aware), then quit.
+        print("Esc -- returning to the home pose")
+        move_to_home(robot, home=home, step_deg=args.max_step_deg)
     finally:
         pipeline.stop()
         cv2.destroyAllWindows()
