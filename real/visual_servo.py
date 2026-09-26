@@ -114,8 +114,8 @@ def main():
             robot.bus.write("I_Coefficient", motor, ki)
             robot.bus.write("D_Coefficient", motor, kd)
 
-    move_to_home(robot, step_deg=args.max_step_deg)
     home = load_home()
+    move_to_home(robot, home=home, step_deg=args.max_step_deg)
     q_home = np.radians([home[f"{name}.pos"] for name in chain.names]) if home else None
 
     pipeline, align, intr, depth_scale = start_camera()

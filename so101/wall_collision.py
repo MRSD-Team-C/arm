@@ -269,7 +269,7 @@ def path_length(waypoints):
                      for a, b in zip(waypoints[:-1], waypoints[1:])))
 
 
-def _goal_solutions(chain, target, seeds, n_random, rng, tol=0.005):
+def _goal_solutions(chain, target, seeds, n_random, rng):
     """Distinct converged IK solutions for target, trying the given seeds first."""
     sols = []
     starts = list(seeds) + [rng.uniform(chain.lower, chain.upper) for _ in range(n_random)]
@@ -350,7 +350,7 @@ def plan_to_target(chain, model, q_start, target, q_home=None, q_prev_goal=None,
     return None
 
 
-def plan_to_joints(chain, model, q_start, q_goal, q_home=None, retreat=DEFAULT_RETREAT):
+def plan_to_joints(chain, model, q_start, q_goal, retreat=DEFAULT_RETREAT):
     """Plan a wall-safe joint path to a given joint configuration (e.g. home).
     Same return value as plan_to_target, or None."""
     q_start, q_goal = np.asarray(q_start, dtype=float), np.asarray(q_goal, dtype=float)
