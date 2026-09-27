@@ -6,7 +6,8 @@ Loop: detect circle (camera frame) -> transform to robot base frame -> plan a
 wall-safe joint path to it (so101.wall_collision) -> step the arm along that
 path. If the circle is lost or no safe path is found, the arm holds its pose
 instead of jumping anywhere; if that lasts --home-after-s (default 3 s), it
-returns to the saved home pose (along a wall-safe path) and waits there.
+returns to the saved home pose and waits there -- along a wall-safe path when
+there is a wall estimate, straight in joint space when there is none.
 
 Wall avoidance: the target sits on a flat wall facing the camera, and the wall
 may move. The wall plane is re-fit from the depth image every frame
@@ -18,8 +19,8 @@ position, and a straight move between two of them can swing the elbow or
 forearm through the wall. When the wall moves, the rest of the current path is
 re-checked against it and replanned if no longer safe; if the wall comes into
 the arm's clearance, the arm backs away along the wall normal. The tip is
-aimed --standoff in front of the target, not onto it. Nothing moves while
-there is no wall estimate.
+aimed --standoff in front of the target, not onto it. Without a wall estimate
+the arm does not track the target; the only motion is the return home.
 
 Safety:
   --max-step-deg limits how far along the planned path the command advances
@@ -173,8 +174,10 @@ def main():
                                   arm_skeleton(chain, q)[0])
             if wall is None:
                 if model is not None:
-                    print("lost the wall -- holding until the target re-acquires it")
-                model, plan = None, None
+                    print("lost the wall -- not tracking until the target re-acquires it")
+                model = None
+                if plan is not None and plan["purpose"] != "home":
+                    plan = None  # a path home is followed with or without a wall
             elif model is None or model.wall is not wall:
                 if model is None:
                     print(f"wall acquired: {wall}")
@@ -251,10 +254,15 @@ def main():
             if (not at_home and (plan is None or plan["purpose"] != "home")
                     and time.time() - last_tracked > args.home_after_s):
                 print(f"no tracked target for {args.home_after_s:.0f} s -- returning to home pose")
-                new = (plan_to_joints(chain, model, q, q_home)
-                       if q_home is not None and model is not None else None)
+                if q_home is None:
+                    new = None
+                elif model is not None:
+                    new = plan_to_joints(chain, model, q, q_home)
+                else:  # no wall estimate: straight joint-space move, not wall-aware
+                    new = dict(waypoints=[q, q_home], kind="direct (no wall)", q_goal=q_home)
                 if new is None:
-                    print("no wall-safe path home (or no wall estimate) -- holding")
+                    print("no home pose saved" if q_home is None
+                          else "no wall-safe path home -- holding")
                     last_tracked = time.time()  # retry after another home_after_s
                 else:
                     plan = new_plan(new, "home", None)
@@ -262,8 +270,9 @@ def main():
 
             # --- step along the planned path, all joints together. Wait (resend the last
             # command) while the arm lags behind, so it can't fall off the checked path,
-            # and don't send anything while this frame's wall fit failed (stale wall).
-            if plan is not None and tracker.misses == 0:
+            # and don't send anything while this frame's wall fit failed (stale wall) --
+            # except on the way home, which goes ahead with or without a wall.
+            if plan is not None and (tracker.misses == 0 or plan["purpose"] == "home"):
                 i = plan["i"]
                 if i < len(plan["path"]) and np.max(np.abs(q - plan["path"][i - 1])) <= np.radians(args.max_lag_deg):
                     plan["i"] = i = i + 1

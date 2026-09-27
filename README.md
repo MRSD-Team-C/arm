@@ -114,7 +114,10 @@ python -m real.visual_servo [--max-step-deg 2] [--smoothing 0.3] [--max-jump-m 0
 
 Each loop iteration: detect the circle → apply (R, t) to get the base-frame
 position → plan a wall-safe joint path to it → step the arm along that path.
-If the circle is lost or no safe path exists, the arm holds its last pose.
+If the circle is lost or no safe path exists, the arm holds its last pose;
+after `--home-after-s` (default 3 s) it returns to the home pose, along a
+wall-safe path when the wall is known and straight in joint space when it is
+not.
 
 Wall avoidance (`so101/wall_collision.py`): the target is on a flat wall, and
 a straight joint move between two IK solutions can swing the elbow or forearm
