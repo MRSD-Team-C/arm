@@ -63,14 +63,13 @@ CALIB_PATH = os.path.join(CALIB_DIR, "camera_robot_calibration.json")
 # shoulder_lift/elbow_flex stalled short of target under the default gains
 # (P=16, I=0 -- no integral term to cancel gravity droop). Verified with
 # tune_shoulder_elbow_pid.py that P=30, I=6 tracks smoothly with no oscillation.
-HEAVY_JOINTS_PID = {"shoulder_lift": (30, 6, 32), "elbow_flex": (30, 6, 32)}
-
+HEAVY_JOINTS_PID = {"shoulder_lift": (25, 15, 32), "elbow_flex": (20, 15, 32)}
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--max-step-deg", type=float, default=2.0,
+    p.add_argument("--max-step-deg", type=float, default=1.0,
                    help="max per-motor joint change per control tick along the planned path")
-    p.add_argument("--max-lag-deg", type=float, default=5.0,
+    p.add_argument("--max-lag-deg", type=float, default=10.0,
                    help="pause advancing along the path while any joint is further than "
                         "this behind the last command")
     p.add_argument("--clearance", type=float, default=0.03,
