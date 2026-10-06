@@ -25,8 +25,8 @@ import time
 
 import cv2
 import numpy as np
-import pyrealsense2 as rs
 
+from so101.camera_config import DETECTOR_KWARGS, start_camera
 from so101.ik import Chain
 from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 from so101.red_circle_detector import RedCircleDetector, draw
@@ -44,16 +44,9 @@ def main():
     robot.connect()
     robot.bus.disable_torque()  # freely movable by hand while collecting
 
-    pipeline = rs.pipeline()
-    config = rs.config()
-    config.enable_stream(rs.stream.color, 640, 480, rs.format.bgr8, 30)
-    config.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, 30)
-    profile = pipeline.start(config)
-    depth_scale = profile.get_device().first_depth_sensor().get_depth_scale()
-    intr = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
-    align = rs.align(rs.stream.color)
+    pipeline, align, intr, depth_scale = start_camera()
 
-    detector = RedCircleDetector()
+    detector = RedCircleDetector(**DETECTOR_KWARGS)
     points = []
 
     print("Move the arm by hand to touch the target circle.")
