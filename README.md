@@ -69,7 +69,7 @@ mounted **above the arm looking down**, and a red circular target.
 
 ```
 python -m tools.realsense_viewer          # camera works, depth looks sane
-python -m so101.red_circle_detector       # red circle detected reliably (m = show HSV mask for tuning)
+python -m so101.red_circle_detector       # every red circle detected + ID'd (type ID + Enter to print its XYZ; m = HSV mask)
 python -m real.print_current_pose         # arm connects; joint angles + FK tip position look right
 python -m real.save_home_pose             # save the current arm pose as the home pose (calibration/home_pose.json)
 ```
@@ -112,8 +112,20 @@ python -m real.visual_servo [--max-step-deg 2] [--smoothing 0.3] [--max-jump-m 0
                             [--clearance 0.03] [--standoff 0.01]
 ```
 
-Each loop iteration: detect the circle → apply (R, t) to get the base-frame
-position → plan a wall-safe joint path to it → step the arm along that path.
+Selecting the target: every red circle in view is drawn with a persistent ID
+(`#1`, `#2`, ...). The arm stays at home until you type an ID and press
+`Enter` in the video window (`Backspace` edits the typed number); only that
+circle is then tracked. Typing another ID switches targets: the arm holds,
+re-fits the wall through the new circle and plans to it. `0` + `Enter`
+releases the target (the arm holds, then homes). If the selected circle is
+hidden, the arm holds and after `--home-after-s` (3 s) returns home, but the
+selection is kept: if the circle reappears near where it was within
+`--keep-target-s` (default 10 s), it keeps its ID and tracking resumes without
+re-entering it. After that the selection is cleared.
+
+Each loop iteration: detect all circles and match them to their IDs → apply
+(R, t) to the selected one to get the base-frame position → plan a wall-safe
+joint path to it → step the arm along that path.
 If the circle is lost or no safe path exists, the arm holds its last pose;
 after `--home-after-s` (default 3 s) it returns to the home pose, along a
 wall-safe path when the wall is known and straight in joint space when it is

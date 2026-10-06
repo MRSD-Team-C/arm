@@ -1,9 +1,11 @@
 """
 Red circle detector for an Intel RealSense depth camera (tested with D435).
 
-For every frame it finds the most prominent red circle in the color image and
-reports its pixel center (u, v), radius in pixels, depth in meters, and the 3D
+For every frame it finds all red circles in the color image and reports each
+one's pixel center (u, v), radius in pixels, depth in meters, and the 3D
 position of the center in the camera frame (X right, Y down, Z forward).
+CircleTracker gives every circle a persistent ID, drawn next to it; type an ID
+and press Enter to select that circle and print its position.
 
 XYZ is calculated using 3d reconstruction from u, v, depth, using the intrinsics and pinhole camera model.
 
@@ -11,7 +13,9 @@ Depth is taken from the depth frame aligned to color, as the median over the
 red pixels inside the detected circle, so a hollow ring or a few missing depth
 pixels do not corrupt the reading.
 
-Controls:
+Controls (in the video window):
+  digits      type a target ID (Backspace deletes)
+  Enter       select the typed ID; 0 + Enter releases the selection
   m           toggle the HSV mask window (useful for tuning thresholds)
   q / Esc     quit
 
@@ -19,7 +23,7 @@ Usage:
   python -m so101.red_circle_detector
   python -m so101.red_circle_detector --width 1280 --height 720 --fps 15
   python -m so101.red_circle_detector --min-sat 80 --min-val 50 --min-radius 10
-  python -m so101.red_circle_detector --no-gui
+  python -m so101.red_circle_detector --no-gui --select 1
 """
 
 import argparse
@@ -66,10 +70,10 @@ class RedCircleDetector:
         m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, self._kernel)
         return m
 
-    def find_circle(self, mask):
-        """Return (u, v, radius) of the largest sufficiently circular red blob, or None."""
+    def find_circles(self, mask):
+        """Return (u, v, radius) of every sufficiently circular red blob, largest first."""
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        best, best_area = None, 0.0
+        found = []
         for cnt in contours:
             area = cv2.contourArea(cnt)
             if area < self.min_area:
@@ -79,9 +83,14 @@ class RedCircleDetector:
                 continue
             if area / (math.pi * r * r) < self.min_circularity:
                 continue
-            if area > best_area:
-                best, best_area = (x, y, r), area
-        return best
+            found.append((area, (x, y, r)))
+        found.sort(key=lambda a: -a[0])
+        return [c for _, c in found]
+
+    def find_circle(self, mask):
+        """Return (u, v, radius) of the largest sufficiently circular red blob, or None."""
+        circles = self.find_circles(mask)
+        return circles[0] if circles else None
 
     def _update_consistency(self, center):
         if center is None:
@@ -120,14 +129,99 @@ class RedCircleDetector:
         if circle is None:
             return None, mask
 
+        return self._measure(circle, mask, depth_m, intrinsics, confirmed), mask
+
+    def detect_all(self, bgr, depth_m=None, intrinsics=None):
+        """Detect every red circle in one frame. Returns (list of Detection, largest first; mask).
+
+        No temporal gate here: `confirmed` is False until a CircleTracker confirms the track.
+        """
+        mask = self.mask(bgr)
+        dets = [self._measure(c, mask, depth_m, intrinsics, False) for c in self.find_circles(mask)]
+        return dets, mask
+
+    def _measure(self, circle, mask, depth_m, intrinsics, confirmed):
         u, v, r = circle
         depth, xyz = None, None
         if depth_m is not None:
             depth = self.circle_depth(depth_m, mask, u, v, r)
             if depth is not None and intrinsics is not None:
                 xyz = tuple(rs.rs2_deproject_pixel_to_point(intrinsics, [u, v], depth))
-        return Detection(u, v, r, depth, xyz, confirmed), mask
+        return Detection(u, v, r, depth, xyz, confirmed)
 
+
+@dataclass
+class Track:
+    id: int | None           # None while tentative (not yet confirmed)
+    det: Detection           # latest detection (the last seen one while the track is missing)
+    hits: int                # consecutive frames matched
+    visible: bool            # matched in the latest frame
+    last_seen: float         # time of the latest match
+
+
+class CircleTracker:
+    """Gives each red circle a persistent integer ID across frames.
+
+    Detections are matched to tracks greedily, closest pairs first, within
+    max(gate_px, track radius); a track that is currently missing gets twice
+    that gate so a circle reappearing near its last position keeps its ID.
+    A track receives an ID only after confirm_frames consecutive matches, so
+    one-frame noise never gets one; tentative tracks die on their first miss,
+    confirmed ones after max_age_s unseen. IDs are the smallest free positive
+    integers, which keeps them short to type.
+    """
+
+    def __init__(self, gate_px=60.0, confirm_frames=3, max_age_s=10.0):
+        self.gate_px = gate_px
+        self.confirm_frames = confirm_frames
+        self.max_age_s = max_age_s
+        self._tracks = []
+
+    def reset(self):
+        self._tracks = []
+
+    def update(self, detections, now=None):
+        """Feed one frame's detections. Returns {id: Track} of confirmed tracks (visible or missing)."""
+        now = time.time() if now is None else now
+        pairs = []
+        for ti, trk in enumerate(self._tracks):
+            gate = max(self.gate_px, trk.det.radius) * (1.0 if trk.visible else 2.0)
+            for di, det in enumerate(detections):
+                dist = math.hypot(det.u - trk.det.u, det.v - trk.det.v)
+                if dist <= gate:
+                    # Confirmed tracks claim detections before tentative ones.
+                    pairs.append((trk.id is None, dist, ti, di))
+        pairs.sort()
+
+        used_t, used_d = set(), set()
+        for _, _, ti, di in pairs:
+            if ti in used_t or di in used_d:
+                continue
+            used_t.add(ti)
+            used_d.add(di)
+            trk = self._tracks[ti]
+            trk.det, trk.hits, trk.visible, trk.last_seen = detections[di], trk.hits + 1, True, now
+
+        kept = []
+        for ti, trk in enumerate(self._tracks):
+            if ti not in used_t:
+                trk.visible, trk.hits = False, 0
+                if trk.id is None or now - trk.last_seen > self.max_age_s:
+                    continue
+            kept.append(trk)
+        for di, det in enumerate(detections):
+            if di not in used_d:
+                kept.append(Track(None, det, 1, True, now))
+        self._tracks = kept
+
+        in_use = {trk.id for trk in kept if trk.id is not None}
+        for trk in kept:
+            if trk.id is None and trk.hits >= self.confirm_frames:
+                trk.id = next(i for i in range(1, len(in_use) + 2) if i not in in_use)
+                in_use.add(trk.id)
+            if trk.visible:
+                trk.det.confirmed = trk.id is not None
+        return {trk.id: trk for trk in kept if trk.id is not None}
 
 
 def draw(frame, det, fps):
@@ -148,6 +242,84 @@ def draw(frame, det, fps):
     cv2.putText(frame, f"{fps:4.1f} fps", (frame.shape[1] - 95, 28),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2, cv2.LINE_AA)
     h, w = frame.shape[:2]
+    cv2.drawMarker(frame, (w // 2, h // 2), (255, 0, 0), cv2.MARKER_CROSS, 20, 1)
+
+
+class IdInput:
+    """Collects a typed target ID from cv2.waitKey codes: digits, Backspace, Enter."""
+
+    def __init__(self, max_digits=3):
+        self.buffer = ""
+        self.max_digits = max_digits
+
+    def feed(self, key):
+        """Returns the entered ID on Enter (0 means release the selection), otherwise None."""
+        if ord("0") <= key <= ord("9"):
+            if len(self.buffer) < self.max_digits:
+                self.buffer += chr(key)
+        elif key in (8, 127):  # Backspace / Delete
+            self.buffer = self.buffer[:-1]
+        elif key in (10, 13, 141) and self.buffer:  # Enter, keypad Enter
+            value, self.buffer = int(self.buffer), ""
+            return value
+        return None
+
+
+def _text(frame, s, org, color, scale=0.6):
+    cv2.putText(frame, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), 4, cv2.LINE_AA)
+    cv2.putText(frame, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color, 2, cv2.LINE_AA)
+
+
+def _dashed_circle(frame, c, r, color, thickness, dash_deg=15):
+    for a in range(0, 360, 2 * dash_deg):
+        cv2.ellipse(frame, c, (r, r), 0, a, a + dash_deg, color, thickness, cv2.LINE_AA)
+
+
+def draw_tracks(frame, tracks, selected_id, typed, fps):
+    """Draw every visible tracked circle with its #ID (selected one thick green) and a selection header.
+
+    `tracks` is CircleTracker.update()'s {id: Track}; a selected track that is
+    currently missing is drawn dashed gray at its last position.
+    """
+    green, orange, gray, red = (0, 255, 0), (0, 165, 255), (160, 160, 160), (0, 0, 255)
+    for tid, trk in sorted(tracks.items()):
+        d, sel = trk.det, tid == selected_id
+        c, r = (int(round(d.u)), int(round(d.v))), int(round(d.radius))
+        if trk.visible:
+            color = green if sel else orange
+            cv2.circle(frame, c, r, color, 4 if sel else 2)
+            cv2.drawMarker(frame, c, (255, 255, 255), cv2.MARKER_CROSS, 12, 2)
+        elif sel:
+            color = gray
+            _dashed_circle(frame, c, r, color, 2)
+        else:
+            continue
+        label = f"#{tid}" + (f"  {d.depth_m:.2f}m" if d.depth_m is not None else "")
+        _text(frame, label, (max(c[0] - r, 5), max(c[1] - r - 10, 20)), color, scale=0.8)
+
+    visible = sorted(tid for tid, trk in tracks.items() if trk.visible)
+    sel = tracks.get(selected_id) if selected_id is not None else None
+    line2 = None
+    if selected_id is None:
+        head, color = f"no target selected  (visible IDs: {visible or 'none'})", orange
+    elif sel is None:
+        head, color = f"target #{selected_id}: lost", red
+    elif not sel.visible:
+        head, color = f"target #{selected_id}: missing for {time.time() - sel.last_seen:.1f} s", gray
+    else:
+        d, color = sel.det, green
+        depth_txt = f"{d.depth_m:.3f} m" if d.depth_m is not None else "no depth"
+        head = f"target #{selected_id}: u={d.u:.0f} v={d.v:.0f} r={d.radius:.0f}px  d={depth_txt}"
+        if d.xyz_m is not None:
+            line2 = "XYZ=(%+.3f, %+.3f, %+.3f) m" % d.xyz_m
+    _text(frame, head, (10, 28), color)
+    if line2:
+        _text(frame, line2, (10, 55), color)
+
+    h, w = frame.shape[:2]
+    prompt = f"select id: {typed}_" if typed else "type ID + Enter to select, 0 + Enter to release"
+    _text(frame, prompt, (10, h - 15), (255, 255, 255))
+    _text(frame, f"{fps:4.1f} fps", (w - 95, 28), (255, 255, 255))
     cv2.drawMarker(frame, (w // 2, h // 2), (255, 0, 0), cv2.MARKER_CROSS, 20, 1)
 
 
@@ -182,6 +354,9 @@ def main():
     p.add_argument("--min-circularity", type=float, default=0.6, help="contour area / enclosing circle area")
     p.add_argument("--consistency-px", type=float, default=60.0)
     p.add_argument("--consistency-frames", type=int, default=3)
+    p.add_argument("--max-age-s", type=float, default=10.0,
+                   help="keep a circle's ID this long after it disappears, so it keeps it if it comes back")
+    p.add_argument("--select", type=int, default=None, help="ID to select at startup (e.g. with --no-gui)")
     p.add_argument("--print-hz", type=float, default=5.0, help="terminal print rate, 0 to disable")
     p.add_argument("--no-gui", action="store_true")
     args = p.parse_args()
@@ -203,6 +378,11 @@ def main():
 
     detector = RedCircleDetector(args.min_sat, args.min_val, args.min_area, args.min_radius,
                                  args.min_circularity, args.consistency_px, args.consistency_frames)
+    tracker = CircleTracker(gate_px=args.consistency_px, confirm_frames=args.consistency_frames,
+                            max_age_s=args.max_age_s)
+    id_input = IdInput()
+    selected_id = args.select
+    selection_seen = False
 
     show_mask = False
     fps, t_prev, t_print = 0.0, time.time(), 0.0
@@ -215,25 +395,36 @@ def main():
             color = np.asanyarray(color_frame.get_data())
             depth_m = np.asanyarray(depth_frame.get_data()).astype(np.float32) * depth_scale
 
-            det, mask = detector.detect(color, depth_m, intr)
-
+            dets, mask = detector.detect_all(color, depth_m, intr)
             now = time.time()
+            tracks = tracker.update(dets, now)
+            if selected_id in tracks:
+                selection_seen = True
+            elif selected_id is not None and selection_seen:
+                # --select may name an ID before it exists; only clear one that existed and expired.
+                print(f"target #{selected_id} lost for {args.max_age_s:.0f} s -- selection cleared")
+                selected_id = None
+
             fps = 0.9 * fps + 0.1 / max(now - t_prev, 1e-6)
             t_prev = now
 
             if args.print_hz > 0 and now - t_print >= 1.0 / args.print_hz:
                 t_print = now
-                if det is None:
-                    print("no circle")
-                elif det.confirmed:
-                    d = f"{det.depth_m:.3f} m" if det.depth_m is not None else "n/a"
-                    xyz = ("(%+.3f, %+.3f, %+.3f) m" % det.xyz_m) if det.xyz_m else "n/a"
-                    print(f"center=({det.u:.1f}, {det.v:.1f}) px  radius={det.radius:.1f} px  "
-                          f"depth={d}  xyz={xyz}")
+                trk = tracks.get(selected_id)
+                if trk is not None and trk.visible:
+                    d = trk.det
+                    depth = f"{d.depth_m:.3f} m" if d.depth_m is not None else "n/a"
+                    xyz = ("(%+.3f, %+.3f, %+.3f) m" % d.xyz_m) if d.xyz_m else "n/a"
+                    print(f"#{selected_id}  center=({d.u:.1f}, {d.v:.1f}) px  radius={d.radius:.1f} px  "
+                          f"depth={depth}  xyz={xyz}")
+                else:
+                    visible = sorted(tid for tid, t in tracks.items() if t.visible)
+                    state = "no target selected" if selected_id is None else f"#{selected_id} not visible"
+                    print(f"{state}  visible IDs: {visible or 'none'}")
 
             if args.no_gui:
                 continue
-            draw(color, det, fps)
+            draw_tracks(color, tracks, selected_id, id_input.buffer, fps)
             cv2.imshow("Red circle detector", color)
             if show_mask:
                 cv2.imshow("Mask", mask)
@@ -244,6 +435,17 @@ def main():
                 show_mask = not show_mask
                 if not show_mask:
                     cv2.destroyWindow("Mask")
+            entered = id_input.feed(key)
+            if entered == 0:
+                print("selection released")
+                selected_id, selection_seen = None, False
+            elif entered is not None:
+                if entered in tracks:
+                    print(f"selected target #{entered}")
+                    selected_id, selection_seen = entered, True
+                else:
+                    print(f"no circle with ID {entered} -- visible IDs: "
+                          f"{sorted(tid for tid, t in tracks.items() if t.visible) or 'none'}")
     except KeyboardInterrupt:
         pass
     finally:

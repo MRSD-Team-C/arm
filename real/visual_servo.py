@@ -1,6 +1,16 @@
-"""Real-time visual servoing: keep the SO-101's tip on the red target circle
-as it (or the arm) moves, using the camera->robot calibration from
+"""Real-time visual servoing: keep the SO-101's tip on the selected red target
+circle as it (or the arm) moves, using the camera->robot calibration from
 calibrate_transform.py.
+
+Target selection: every red circle in view gets a persistent ID drawn next to
+it. The arm stays at home until you type an ID and press Enter in the video
+window; then only that circle is tracked. Typing another ID switches targets
+(the arm holds, re-fits the wall through the new circle and plans to it);
+0 + Enter releases the target. If the selected circle disappears the arm
+holds, and after --home-after-s returns home -- but the selection is kept:
+if the circle reappears near its last position within --keep-target-s
+(default 10 s) it keeps its ID and tracking resumes, otherwise the selection
+is cleared.
 
 Loop: detect circle (camera frame) -> transform to robot base frame -> plan a
 wall-safe joint path to it (so101.wall_collision) -> step the arm along that
@@ -30,7 +40,9 @@ Safety:
   Start with the circle held still and check the arm settles smoothly before
   moving the circle around.
 
-Controls:
+Controls (in the video window):
+  digits      type a target ID (Backspace deletes)
+  Enter       track the typed ID; 0 + Enter releases the target
   w           drop the wall estimate and re-acquire it on the next detection
   Esc         step straight back to the home pose (not wall-aware), then quit
               (torque released on disconnect; Ctrl-C quits without homing)
@@ -50,7 +62,7 @@ import numpy as np
 from so101.camera_config import DETECTOR_KWARGS, start_camera
 from so101.ik import Chain
 from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
-from so101.red_circle_detector import RedCircleDetector, draw
+from so101.red_circle_detector import CircleTracker, IdInput, RedCircleDetector, draw_tracks
 from so101.wall_collision import (DEFAULT_RETREAT, ArmCollisionModel, WallTracker, arm_skeleton,
                                   densify, depth_to_points, plan_to_joints, plan_to_target)
 from real.home_pose import load_home, move_to_home
@@ -91,6 +103,10 @@ def main():
     p.add_argument("--home-after-s", type=float, default=3.0,
                    help="return to the home pose after this long without a tracked target "
                         "(target lost or IK not converging)")
+    p.add_argument("--keep-target-s", type=float, default=10.0,
+                   help="keep the selected circle's ID this long after it was last seen; if it "
+                        "reappears near its last position in time, tracking resumes without "
+                        "re-entering the ID (never shorter than --home-after-s)")
     args = p.parse_args()
 
     with open(CALIB_PATH) as f:
@@ -122,6 +138,12 @@ def main():
     pipeline, align, intr, depth_scale = start_camera()
 
     detector = RedCircleDetector(**DETECTOR_KWARGS)
+    # IDs outlive a short occlusion for as long as the arm holds before homing.
+    circles = CircleTracker(gate_px=detector.consistency_px, confirm_frames=detector.consistency_frames,
+                            max_age_s=max(args.keep_target_s, args.home_after_s))
+    id_input = IdInput()
+    selected_id = None
+    t_ids_print = 0.0
 
     obs = robot.get_observation()
     q = np.radians([obs[f"{name}.pos"] for name in chain.names])
@@ -154,12 +176,24 @@ def main():
             color = np.asanyarray(color_frame.get_data())
             depth_m = np.asanyarray(depth_frame.get_data()).astype(np.float32) * depth_scale
 
-            det, _ = detector.detect(color, depth_m, intr)
-            seen = det is not None and det.confirmed and det.xyz_m is not None
-
+            dets, _ = detector.detect_all(color, depth_m, intr)
             now = time.time()
+            tracks = circles.update(dets, now)
+            if selected_id is not None and selected_id not in tracks:
+                # Expired IDs get reused by new circles, so never keep following a stale one.
+                print(f"target #{selected_id} gone for {circles.max_age_s:.0f} s -- selection cleared")
+                selected_id = None
+            trk = tracks.get(selected_id) if selected_id is not None else None
+            seen = trk is not None and trk.visible and trk.det.xyz_m is not None
+            det = trk.det if seen else None
+
             fps = 0.9 * fps + 0.1 / max(now - t_prev, 1e-6)
             t_prev = now
+            if selected_id is None and now - t_ids_print >= 1.0:
+                t_ids_print = now
+                visible = sorted(tid for tid, c in tracks.items() if c.visible)
+                print(f"no target selected -- type an ID + Enter in the video window. "
+                      f"visible IDs: {visible or 'none'}")
 
             # Always plan from where the arm actually is, not from the last command --
             # if the real motion can't keep up with the target (rate limit, gravity, an
@@ -253,6 +287,9 @@ def main():
             if (not at_home and (plan is None or plan["purpose"] != "home")
                     and time.time() - last_tracked > args.home_after_s):
                 print(f"no tracked target for {args.home_after_s:.0f} s -- returning to home pose")
+                if selected_id is not None:
+                    print(f"still waiting for target #{selected_id} (kept for {circles.max_age_s:.0f} s "
+                          "after it was last seen)")
                 if q_home is None:
                     new = None
                 elif model is not None:
@@ -281,7 +318,7 @@ def main():
                     print("at home pose")
                     plan, at_home = None, True
 
-            draw(color, det, fps)
+            draw_tracks(color, tracks, selected_id, id_input.buffer, fps)
             cv2.putText(color, f"tracking target: {smoothed_target.round(3)}", (10, 85),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
             status = "wall: none (needs the target to acquire)" if wall is None else (
@@ -296,6 +333,27 @@ def main():
             if key == ord("w"):
                 print("dropping the wall estimate -- re-acquiring on the next detection")
                 tracker.reset()
+            entered = id_input.feed(key)
+            if entered is not None:
+                visible = sorted(tid for tid, c in tracks.items() if c.visible)
+                if entered == 0:
+                    new_sel = None
+                    print("selection released -- holding, then home after "
+                          f"{args.home_after_s:.0f} s")
+                elif entered in tracks:
+                    new_sel = entered
+                else:
+                    new_sel = selected_id
+                    print(f"no circle with ID {entered} -- visible IDs: {visible or 'none'}")
+                if new_sel != selected_id:
+                    selected_id = new_sel
+                    have_target, rejected = False, 0
+                    if plan is not None and plan["purpose"] == "target":
+                        plan = None  # hold; plan to the new target from here
+                    if selected_id is not None:
+                        # The new circle may be on another surface: re-fit the wall through it.
+                        print(f"selected target #{selected_id} -- re-acquiring the wall through it")
+                        tracker.reset()
 
         # Esc: step straight back to the saved home pose (not wall-aware), then quit.
         print("Esc -- returning to the home pose")
