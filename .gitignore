@@ -1,3 +1,8 @@
 __pycache__/
 *.pyc
 .venv/
+
+# Per-setup calibration outputs (regenerate on each machine)
+calibration/calibration_points.json
+calibration/camera_robot_calibration.json
+calibration/home_pose.json
