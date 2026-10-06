@@ -63,13 +63,35 @@ Features:
 ## 4. Real arm: calibration → visual servoing
 
 Hardware: an SO-101 follower on `/dev/ttyACM0`, an Intel RealSense (D435)
-mounted **above the arm looking down**, and a red circular target.
+mounted **above the arm looking down**, and one or more red circular targets.
+Plug the camera into a USB 3 port; over USB 2 the 30 fps color + depth modes
+are not available.
+
+**Workflow at a glance** (from the repo root, in the `lerobot` env):
+
+```
+conda activate lerobot
+cd ~/VisualServoing_ArmIK
+
+# 0. check the hardware (once per setup)
+python -m tools.realsense_viewer
+python -m so101.red_circle_detector       # IDs appear on each circle; type an ID + Enter to print its XYZ
+python -m real.print_current_pose
+python -m real.save_home_pose
+
+# 1-2. calibrate camera -> robot (after moving the camera or changing so101/camera_config.py)
+python -m real.collect_calibration_data   # keep only ONE red circle in view
+python -m real.calibrate_transform
+
+# 3. servo: arm goes home, you type a circle's ID + Enter, the arm tracks it
+python -m real.visual_servo
+```
 
 **Step 0: check the hardware**
 
 ```
 python -m tools.realsense_viewer          # camera works, depth looks sane
-python -m so101.red_circle_detector       # red circle detected reliably (m = show HSV mask for tuning)
+python -m so101.red_circle_detector       # every red circle detected + ID'd (type ID + Enter to print its XYZ; m = HSV mask)
 python -m real.print_current_pose         # arm connects; joint angles + FK tip position look right
 python -m real.save_home_pose             # save the current arm pose as the home pose (calibration/home_pose.json)
 ```
@@ -86,8 +108,10 @@ a single IK target to confirm IK matches the real arm.
 python -m real.collect_calibration_data
 ```
 
-Torque is off during this step, so you move the arm by hand. Put the tip on
-the red circle, wait for a *confirmed* detection, and press `SPACE`/`c`. Each
+Torque is off during this step, so you move the arm by hand. Keep only one red
+circle in view: this script uses the largest detected circle, not the IDs.
+Put the tip on the red circle, wait for a *confirmed* detection, and press
+`SPACE`/`c`. Each
 capture records the circle's position in the camera frame and the tip's
 position in the base frame (from FK). Move the circle between captures and
 spread the points out in 3D, not all at one height. Collect at least 6–8
@@ -110,10 +134,43 @@ example a misread circle). Recollect in that case.
 ```
 python -m real.visual_servo [--max-step-deg 2] [--smoothing 0.3] [--max-jump-m 0.08]
                             [--clearance 0.03] [--standoff 0.01]
+                            [--home-after-s 3] [--keep-target-s 10]
 ```
 
-Each loop iteration: detect the circle → apply (R, t) to get the base-frame
-position → plan a wall-safe joint path to it → step the arm along that path.
+Typical session:
+
+1. Start the script. The arm steps to the home pose and waits; the terminal
+   prints the visible circle IDs once a second.
+2. Click the video window so it has keyboard focus, type the ID of the
+   circle to follow (e.g. `2`), and press `Enter`. That circle turns green
+   and the arm starts tracking it.
+3. To switch, type another ID + `Enter`. To stop tracking, type `0` +
+   `Enter`; the arm holds, then returns home.
+4. Press `Esc` to return home and quit.
+
+Controls (in the video window):
+
+| Key | Action |
+|---|---|
+| digits, `Backspace` | type / edit a target ID (shown at the bottom of the window) |
+| `Enter` | track the typed ID; `0` + `Enter` releases the target |
+| `w` | drop the wall estimate and re-acquire it through the target |
+| `Esc` | step straight back to home (not wall-aware), then quit |
+
+Selecting the target: every red circle in view is drawn with a persistent ID
+(`#1`, `#2`, ...). The arm stays at home until you type an ID and press
+`Enter` in the video window (`Backspace` edits the typed number); only that
+circle is then tracked. Typing another ID switches targets: the arm holds,
+re-fits the wall through the new circle and plans to it. `0` + `Enter`
+releases the target (the arm holds, then homes). If the selected circle is
+hidden, the arm holds and after `--home-after-s` (3 s) returns home, but the
+selection is kept: if the circle reappears near where it was within
+`--keep-target-s` (default 10 s), it keeps its ID and tracking resumes without
+re-entering it. After that the selection is cleared.
+
+Each loop iteration: detect all circles and match them to their IDs → apply
+(R, t) to the selected one to get the base-frame position → plan a wall-safe
+joint path to it → step the arm along that path.
 If the circle is lost or no safe path exists, the arm holds its last pose;
 after `--home-after-s` (default 3 s) it returns to the home pose, along a
 wall-safe path when the wall is known and straight in joint space when it is
@@ -142,8 +199,8 @@ Safety measures:
 - `--max-jump-m` rejects detections that jump too far from the last target.
 - `--smoothing` applies an EMA filter to the target.
 
-At startup the script raises the PID gains on `shoulder_lift` and
-`elbow_flex` to (30, 6, 32) to counter gravity droop. Hold the circle still
+At startup the script raises the PID gains (P, I, D) on `shoulder_lift` to
+(25, 15, 32) and on `elbow_flex` to (20, 15, 32) to counter gravity droop. Hold the circle still
 at first and check that the arm settles smoothly before you move it. Press
 `Esc` to step the arm straight back to the home pose (not wall-aware) and
 quit, which also releases torque. Ctrl-C in the terminal quits without
