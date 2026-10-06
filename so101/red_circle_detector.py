@@ -5,6 +5,8 @@ For every frame it finds the most prominent red circle in the color image and
 reports its pixel center (u, v), radius in pixels, depth in meters, and the 3D
 position of the center in the camera frame (X right, Y down, Z forward).
 
+XYZ is calculated using 3d reconstruction from u, v, depth, using the intrinsics and pinhole camera model.
+
 Depth is taken from the depth frame aligned to color, as the median over the
 red pixels inside the detected circle, so a hollow ring or a few missing depth
 pixels do not corrupt the reading.
@@ -125,6 +127,7 @@ class RedCircleDetector:
             if depth is not None and intrinsics is not None:
                 xyz = tuple(rs.rs2_deproject_pixel_to_point(intrinsics, [u, v], depth))
         return Detection(u, v, r, depth, xyz, confirmed), mask
+
 
 
 def draw(frame, det, fps):
