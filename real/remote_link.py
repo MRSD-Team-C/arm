@@ -1,0 +1,303 @@
+"""Command link between the ground station and real.visual_servo (remote mode).
+
+The control loop stays on the robot computer (Jetson); the link only carries
+small commands up and a small status dict down, so its latency or losses never
+reach the servo loop. Video goes separately (real.video_stream).
+
+Commands (Command.op):
+  heartbeat    sent by the ground station every heartbeat_s; the robot side
+               releases the target when it stops hearing them (link_ok())
+  select_at    follow the circle at the normalized image point (u, v), 0-1 --
+               a click, not an ID, so the ground side needs no detection
+               metadata, only the video: the robot picks the nearest circle
+               and highlights it in the video
+  select_id    follow circle #id
+  release      stop following (the arm holds, then returns home)
+  home         release and return home now
+  reset_wall   drop the wall estimate (like `w` in the video window)
+
+Reliability: every command carries (sid, seq) -- sid is random per ground
+station run, seq counts up. The ground side resends a command until its seq
+comes back in the status' "ack" (or gives up after give_up_s); the robot side
+drops repeats of a (sid, seq) it already took.
+
+Transports implement two duck-typed interfaces, so a different link (e.g.
+MAVLink over Herelink) is a drop-in replacement registered in open_*_link():
+
+  robot side:   poll() -> [Command]   new commands since the last call (no heartbeats)
+                ack(seq, result)      record the outcome of a command for the next status
+                send_status(dict)     send status (+ "ack": {seq: result}) to the ground station
+                link_ok(now) -> bool  heard from the ground station within link_timeout_s
+                close()
+  ground side:  send(op, **fields) -> seq
+                tick(now)             resend unacked commands, send heartbeats
+                poll_status() -> dict | None   latest status (None before the first)
+                status_time           time the latest status arrived (None before the first)
+                pending() -> {seq: Command}    commands sent but not acked yet
+                results               {seq: result} of acked (or "timeout") commands
+                close()
+
+Only UDP (one JSON object per datagram) is implemented: it works over any IP
+network -- LAN / WiFi, or a radio that carries Ethernet.
+
+    python -m real.remote_link     # loopback self-test, no hardware
+"""
+
+import json
+import random
+import socket
+import time
+from collections import OrderedDict
+from dataclasses import asdict, dataclass
+
+OPS = ("heartbeat", "select_at", "select_id", "release", "home", "reset_wall")
+MAX_DATAGRAM = 8192
+
+
+@dataclass
+class Command:
+    op: str
+    seq: int = 0
+    sid: int = 0               # ground station session, random per run
+    u: float | None = None     # select_at: normalized column, 0 (left) - 1 (right)
+    v: float | None = None     # select_at: normalized row, 0 (top) - 1 (bottom)
+    id: int | None = None      # select_id
+
+    def to_json(self):
+        return json.dumps({k: val for k, val in asdict(self).items() if val is not None})
+
+    @classmethod
+    def from_json(cls, data):
+        """Parse and validate one message. Raises ValueError if it is not a valid command."""
+        try:
+            d = json.loads(data)
+            cmd = cls(op=d["op"], seq=int(d.get("seq", 0)), sid=int(d.get("sid", 0)))
+            if cmd.op not in OPS:
+                raise ValueError(f"unknown op {cmd.op!r}")
+            if cmd.op == "select_at":
+                cmd.u, cmd.v = float(d["u"]), float(d["v"])
+                if not (0.0 <= cmd.u <= 1.0 and 0.0 <= cmd.v <= 1.0):
+                    raise ValueError(f"select_at outside the image: ({cmd.u}, {cmd.v})")
+            elif cmd.op == "select_id":
+                cmd.id = int(d["id"])
+        except (KeyError, TypeError, AttributeError, json.JSONDecodeError) as e:
+            raise ValueError(f"bad command {data!r}: {e}") from e
+        return cmd
+
+
+def _udp_socket():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setblocking(False)
+    return sock
+
+
+class UdpCommandServer:
+    """Robot side of the UDP link: listens on `port`, replies to whoever sent last.
+
+    Meant for one ground station at a time: messages from a second one would
+    keep switching the session, and resends could then be taken twice.
+    """
+
+    def __init__(self, port, link_timeout_s=3.0, host="0.0.0.0", keep_acks=32):
+        self.sock = _udp_socket()
+        self.sock.bind((host, port))
+        self.port = self.sock.getsockname()[1]
+        self.link_timeout_s = link_timeout_s
+        self.keep_acks = keep_acks
+        self.peer = None           # (host, port) of the ground station that sent last
+        self.last_heard = None     # time of its last message, None before the first
+        self._sid = None           # its session; a new one (restarted ground station) resets _taken
+        self._taken = set()        # seqs of the current session already returned by poll()
+        self._acks = OrderedDict()  # seq -> result, the most recent keep_acks
+
+    def poll(self):
+        cmds = []
+        while True:
+            try:
+                data, addr = self.sock.recvfrom(MAX_DATAGRAM)
+            except (BlockingIOError, InterruptedError):
+                break
+            except OSError:  # e.g. ICMP port unreachable from a reply to a closed peer
+                continue
+            try:
+                cmd = Command.from_json(data.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError) as e:
+                print(f"remote: ignoring {e}")
+                continue
+            self.peer, self.last_heard = addr, time.time()
+            if cmd.sid != self._sid:
+                self._sid, self._taken = cmd.sid, set()
+                self._acks.clear()
+            if cmd.op == "heartbeat":
+                continue
+            if cmd.seq in self._taken:
+                continue  # a resend: our ack hasn't reached the ground station yet
+            self._taken.add(cmd.seq)
+            cmds.append(cmd)
+        return cmds
+
+    def ack(self, seq, result):
+        self._acks[seq] = result
+        self._acks.move_to_end(seq)
+        while len(self._acks) > self.keep_acks:
+            self._acks.popitem(last=False)
+
+    def send_status(self, status):
+        if self.peer is None:
+            return
+        msg = dict(status, ack={str(seq): res for seq, res in self._acks.items()})
+        try:
+            self.sock.sendto(json.dumps(msg).encode("utf-8"), self.peer)
+        except OSError as e:
+            print(f"remote: status not sent: {e}")
+
+    def link_ok(self, now=None):
+        now = time.time() if now is None else now
+        return self.last_heard is not None and now - self.last_heard <= self.link_timeout_s
+
+    def close(self):
+        self.sock.close()
+
+
+class UdpGroundClient:
+    """Ground side of the UDP link: sends to (host, port), reads status replies."""
+
+    def __init__(self, host, port, heartbeat_s=0.5, resend_s=0.3, give_up_s=3.0):
+        self.sock = _udp_socket()
+        self.sock.connect((host, port))
+        self.heartbeat_s, self.resend_s, self.give_up_s = heartbeat_s, resend_s, give_up_s
+        self.sid = random.getrandbits(31)
+        self.results = {}          # seq -> result ("timeout" if never acked)
+        self.status, self.status_time = None, None
+        self._seq = 0
+        self._pending = {}         # seq -> [Command, first sent, last sent]
+        self._t_heartbeat = 0.0
+
+    def _tx(self, cmd):
+        try:
+            self.sock.send(cmd.to_json().encode("utf-8"))
+        except OSError:
+            pass  # robot side not up yet / unreachable: the resend or heartbeat retries
+
+    def send(self, op, **fields):
+        self._seq += 1
+        cmd = Command(op, self._seq, self.sid, **fields)
+        now = time.time()
+        self._pending[cmd.seq] = [cmd, now, now]
+        self._tx(cmd)
+        return cmd.seq
+
+    def tick(self, now=None):
+        now = time.time() if now is None else now
+        if now - self._t_heartbeat >= self.heartbeat_s:
+            self._t_heartbeat = now
+            self._tx(Command("heartbeat", 0, self.sid))
+        for seq, entry in list(self._pending.items()):
+            cmd, t_first, t_last = entry
+            if now - t_first > self.give_up_s:
+                del self._pending[seq]
+                self.results[seq] = "timeout"
+            elif now - t_last >= self.resend_s:
+                entry[2] = now
+                self._tx(cmd)
+
+    def poll_status(self):
+        while True:
+            try:
+                data = self.sock.recv(MAX_DATAGRAM)
+            except (BlockingIOError, InterruptedError):
+                break
+            except OSError:  # ICMP port unreachable: nothing listening on the robot side
+                continue
+            try:
+                status = json.loads(data.decode("utf-8"))
+                acks = {int(seq): res for seq, res in status.pop("ack", {}).items()}
+            except (ValueError, UnicodeDecodeError, AttributeError):
+                continue
+            self.status, self.status_time = status, time.time()
+            for seq, res in acks.items():
+                if self._pending.pop(seq, None) is not None:
+                    self.results[seq] = res
+        return self.status
+
+    def pending(self):
+        return {seq: entry[0] for seq, entry in self._pending.items()}
+
+    def close(self):
+        self.sock.close()
+
+
+def open_command_link(spec, link_timeout_s=3.0):
+    """Robot side link from a spec: "udp:PORT" or "udp:HOST:PORT" (HOST = interface to bind)."""
+    kind, _, rest = spec.partition(":")
+    if kind == "udp":
+        host, _, port = rest.rpartition(":")
+        return UdpCommandServer(int(port), link_timeout_s, host=host or "0.0.0.0")
+    raise ValueError(f"unknown link {spec!r} (expected udp:PORT)")
+
+
+def open_ground_link(spec):
+    """Ground side link from a spec: "udp:HOST:PORT" (the robot computer's address)."""
+    kind, _, rest = spec.partition(":")
+    if kind == "udp":
+        host, _, port = rest.rpartition(":")
+        if not host:
+            raise ValueError(f"{spec!r}: the ground side needs the robot's address, udp:HOST:PORT")
+        return UdpGroundClient(host, int(port))
+    raise ValueError(f"unknown link {spec!r} (expected udp:HOST:PORT)")
+
+
+def _self_test():
+    def settle():
+        time.sleep(0.05)  # let loopback datagrams arrive
+
+    server = UdpCommandServer(0, link_timeout_s=1.0, host="127.0.0.1")
+    client = UdpGroundClient("127.0.0.1", server.port, resend_s=0.1, give_up_s=1.0)
+    assert not server.link_ok(), "link up before any message"
+
+    # heartbeat brings the link up; it is not returned as a command
+    client.tick()
+    settle()
+    assert server.poll() == [] and server.link_ok()
+    assert not server.link_ok(time.time() + 1.5), "link still up after the timeout"
+
+    # a command round trip, with a resend that must be dropped as a repeat
+    seq = client.send("select_at", u=0.25, v=0.75)
+    client.tick(time.time() + 0.2)
+    settle()
+    cmds = server.poll()
+    assert [(c.op, c.seq, c.u, c.v) for c in cmds] == [("select_at", seq, 0.25, 0.75)], cmds
+    assert seq in client.pending()
+    server.ack(seq, "ok")
+    server.send_status({"selected": 3})
+    settle()
+    assert client.poll_status() == {"selected": 3}
+    assert client.pending() == {} and client.results[seq] == "ok"
+
+    # malformed and out-of-range messages are ignored
+    raw = _udp_socket()
+    raw.sendto(b"not json", ("127.0.0.1", server.port))
+    raw.sendto(b'{"op": "select_at", "seq": 9, "u": 2, "v": 0}', ("127.0.0.1", server.port))
+    raw.sendto(b'{"op": "fly", "seq": 10}', ("127.0.0.1", server.port))
+    raw.close()
+    settle()
+    assert server.poll() == []
+
+    # a restarted ground station (new sid) starts at seq 1 again and must not be dropped
+    client2 = UdpGroundClient("127.0.0.1", server.port)
+    seq2 = client2.send("release")
+    settle()
+    assert [(c.op, c.seq) for c in server.poll()] == [("release", seq2)]
+
+    # an unacked command is given up
+    seq3 = client.send("home")
+    client.tick(time.time() + 1.5)
+    assert client.results[seq3] == "timeout" and client.pending() == {}
+
+    for link in (server, client, client2):
+        link.close()
+    print("remote_link self-test passed")
+
+
+if __name__ == "__main__":
+    _self_test()

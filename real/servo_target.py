@@ -2,8 +2,8 @@
 
 A selector picks one Track out of CircleTracker.update()'s {id: Track} every
 frame. visual_servo only looks at `selector.track` and at whether it changed,
-so manual selection (type an ID) and automatic selection (--single, largest
-circle) share one control loop.
+so manual selection (type an ID, or pick one remotely: real.remote_link)
+and automatic selection (--single, largest circle) share one control loop.
 
 Selectors hold on to the Track *object*, not just its ID: CircleTracker hands
 out the smallest free ID, so a new circle confirmed in the same frame the
@@ -11,6 +11,7 @@ selected one expires gets that same ID, and following the ID would silently
 switch the arm to a different circle.
 """
 
+import math
 import time
 
 import numpy as np
@@ -34,37 +35,92 @@ class _Selector:
             return True
         return False
 
+    def release(self):
+        """Stop following the current track (the arm holds, then returns home). True if there was one."""
+        if self.track is None:
+            return False
+        print("selection released -- holding, then returning home")
+        self.track = None
+        return True
+
 
 class ManualSelector(_Selector):
-    """Follow the circle whose ID was typed in the video window; 0 + Enter releases it."""
+    """Follow the circle whose ID was typed in the video window, or that was picked
+    remotely (real.remote_link commands: a click, an ID, release); 0 + Enter releases it.
 
-    def __init__(self, hint_period_s=1.0):
+    A click selects the visible circle nearest to it, if its center is within
+    max(click_radius_scale * radius, click_px) of the click.
+    """
+
+    def __init__(self, hint_period_s=1.0, remote=False, click_px=40.0, click_radius_scale=1.5):
         super().__init__()
         self.id_input = IdInput()
         self.hint_period_s = hint_period_s
+        self.click_px = click_px
+        self.click_radius_scale = click_radius_scale
+        self.how_to_select = ("click a circle in the ground station, or type an ID + Enter in the video window"
+                              if remote else "type an ID + Enter in the video window")
+        self.results = {}  # seq -> outcome of each command handled by the latest update()
         self._t_hint = 0.0
 
-    def update(self, tracks, key, now=None):
-        """Feed one frame's tracks and cv2.waitKey code. Returns True if the followed track changed."""
+    def update(self, tracks, key, now=None, commands=(), frame_size=None):
+        """Feed one frame's tracks, cv2.waitKey code and remote commands. Returns True if the followed track changed.
+
+        `commands` are real.remote_link.Command; select_at, select_id, release
+        and home (= release) are handled here, with their outcome left in
+        self.results[seq] ("ok", "no circle", "no such id"); other ops are
+        ignored. `frame_size` = (width, height) maps select_at's normalized
+        point to pixels.
+        """
         now = time.time() if now is None else now
         changed = self._drop_if_gone(tracks)
+        before = self.track
         entered = self.id_input.feed(key)
         if entered == 0:
-            if self.track is not None:
-                print("selection released -- holding, then returning home")
-                self.track, changed = None, True
+            self.release()
         elif entered is not None:
-            trk = tracks.get(entered)
-            if trk is None:
-                print(f"no circle with ID {entered} -- visible IDs: {visible_ids(tracks) or 'none'}")
-            elif trk is not self.track:
-                print(f"selected target #{entered}")
-                self.track, changed = trk, True
+            self._select_id(tracks, entered)
+        self.results = {}
+        for cmd in commands:
+            if cmd.op == "select_at":
+                w, h = frame_size
+                self.results[cmd.seq] = self._select_at(tracks, cmd.u * w, cmd.v * h)
+            elif cmd.op == "select_id":
+                self.results[cmd.seq] = self._select_id(tracks, cmd.id)
+            elif cmd.op in ("release", "home"):
+                self.release()
+                self.results[cmd.seq] = "ok"
         if self.track is None and now - self._t_hint >= self.hint_period_s:
             self._t_hint = now
-            print("no target selected -- type an ID + Enter in the video window. "
+            print(f"no target selected -- {self.how_to_select}. "
                   f"visible IDs: {visible_ids(tracks) or 'none'}")
-        return changed
+        return changed or self.track is not before
+
+    def _select_id(self, tracks, tid):
+        trk = tracks.get(tid)
+        if trk is None:
+            print(f"no circle with ID {tid} -- visible IDs: {visible_ids(tracks) or 'none'}")
+            return "no such id"
+        if trk is not self.track:
+            print(f"selected target #{tid}")
+            self.track = trk
+        return "ok"
+
+    def _select_at(self, tracks, x, y):
+        hits = []
+        for trk in tracks.values():
+            if trk.visible:
+                dist = math.hypot(trk.det.u - x, trk.det.v - y)
+                if dist <= max(self.click_radius_scale * trk.det.radius, self.click_px):
+                    hits.append((dist, trk))
+        if not hits:
+            print(f"no circle at the click ({x:.0f}, {y:.0f}) px -- visible IDs: {visible_ids(tracks) or 'none'}")
+            return "no circle"
+        trk = min(hits, key=lambda hit: hit[0])[1]
+        if trk is not self.track:
+            print(f"selected target #{trk.id} (clicked)")
+            self.track = trk
+        return "ok"
 
     def draw(self, frame, tracks, fps):
         draw_tracks(frame, tracks, self.track.id if self.track else None, self.id_input.buffer, fps)
@@ -80,8 +136,8 @@ class LargestSelector(_Selector):
     tracking resumes when it reappears.
     """
 
-    def update(self, tracks, key=None, now=None):
-        """Feed one frame's tracks (key is ignored). Returns True if the followed track changed."""
+    def update(self, tracks, key=None, now=None, commands=(), frame_size=None):
+        """Feed one frame's tracks (key and commands are ignored). Returns True if the followed track changed."""
         changed = self._drop_if_gone(tracks)
         if self.track is None or not self.track.visible:
             visible = [trk for trk in tracks.values() if trk.visible]

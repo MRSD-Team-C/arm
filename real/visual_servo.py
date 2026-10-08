@@ -51,9 +51,18 @@ Controls (in the video window):
   Esc         step straight back to the home pose (not wall-aware), then quit
               (torque released on disconnect; Ctrl-C quits without homing)
 
+Remote operation (robot computer without a screen, operator on another one):
+  --stream-port serves the annotated video as MJPEG (real.video_stream), and
+  --remote takes commands from real.ground_station (real.remote_link): click a
+  circle to follow it, release, return home, re-acquire the wall. The loop
+  itself is unchanged; only the selection input differs. If the ground station
+  goes silent for --link-timeout-s, the target is released (hold, then home).
+  --display none skips the local window (then Ctrl-C quits, without homing).
+
     conda activate lerobot
     python -m real.visual_servo            # pick a target by ID
     python -m real.visual_servo --single   # auto-track the largest circle
+    python -m real.visual_servo --remote udp:5005 --stream-port 8080 --display none
 """
 
 import argparse
@@ -71,7 +80,9 @@ from so101.red_circle_detector import CircleTracker, RedCircleDetector
 from so101.wall_collision import (DEFAULT_RETREAT, ArmCollisionModel, WallTracker, arm_skeleton,
                                   densify, depth_to_points, plan_to_joints, plan_to_target)
 from real.home_pose import load_home, move_to_home
-from real.servo_target import LargestSelector, ManualSelector, TargetFilter
+from real.remote_link import open_command_link
+from real.servo_target import LargestSelector, ManualSelector, TargetFilter, visible_ids
+from real.video_stream import MjpegServer
 
 PORT = "/dev/ttyACM0"
 ROBOT_ID = "my_awesome_follower_arm"
@@ -116,11 +127,31 @@ def main():
                         "re-entering the ID (never shorter than --home-after-s)")
     p.add_argument("--single", action="store_true",
                    help="track only the largest red circle, automatically -- no IDs, no selection")
+    p.add_argument("--remote", metavar="SPEC", default=None,
+                   help="take target selection commands from real.ground_station over this link, "
+                        "e.g. udp:5005 (listen on UDP port 5005)")
+    p.add_argument("--link-timeout-s", type=float, default=3.0,
+                   help="with --remote: release the target when the ground station has been silent "
+                        "this long (it sends heartbeats twice a second)")
+    p.add_argument("--stream-port", type=int, default=None,
+                   help="serve the annotated video as MJPEG at http://<this-host>:PORT/stream.mjpg")
+    p.add_argument("--display", choices=("window", "none"), default="window",
+                   help="none: no local video window (and no keyboard; Ctrl-C quits without homing)")
     args = p.parse_args()
+    if args.remote and args.single:
+        p.error("--remote picks the target from the ground station; it can't be combined with --single")
 
     with open(CALIB_PATH) as f:
         calib = json.load(f)
     R, t = np.array(calib["R"]), np.array(calib["t"])
+
+    # Open the ports before touching the hardware, so a port in use fails early.
+    link = open_command_link(args.remote, args.link_timeout_s) if args.remote else None
+    streamer = MjpegServer(args.stream_port) if args.stream_port else None
+    if link is not None:
+        print(f"remote: waiting for the ground station on {args.remote}")
+    if streamer is not None:
+        print(f"video: http://<this-host>:{streamer.port}/stream.mjpg")
 
     chain = Chain()
 
@@ -150,7 +181,7 @@ def main():
     # IDs outlive a short occlusion for as long as the arm holds before homing.
     circles = CircleTracker(gate_px=detector.consistency_px, confirm_frames=detector.consistency_frames,
                             max_age_s=max(args.keep_target_s, args.home_after_s))
-    selector = LargestSelector() if args.single else ManualSelector()
+    selector = LargestSelector() if args.single else ManualSelector(remote=link is not None)
 
     obs = robot.get_observation()
     q = np.radians([obs[f"{name}.pos"] for name in chain.names])
@@ -174,6 +205,9 @@ def main():
     print("Tracking. Hold the circle still first and check the arm settles smoothly.")
     fps, t_prev = 0.0, time.time()
     key = 0xFF  # key pressed during the previous frame (0xFF: none); the selector acts on it
+    link_was_ok = False  # the ground station was heard within --link-timeout-s last frame
+    home_requested = False  # remote "home": go home now instead of after --home-after-s
+    t_status = 0.0
     try:
         while True:
             frames = align.process(pipeline.wait_for_frames(5000))
@@ -186,7 +220,26 @@ def main():
             dets, _ = detector.detect_all(color, depth_m, intr)
             now = time.time()
             tracks = circles.update(dets, now)
-            if selector.update(tracks, key, now):
+            cmds = link.poll() if link is not None else []
+            changed = selector.update(tracks, key, now, commands=cmds,
+                                      frame_size=(color.shape[1], color.shape[0]))
+            link_ok = link is not None and link.link_ok(now)
+            if link_was_ok and not link_ok:
+                print(f"LINK LOST: no word from the ground station for {args.link_timeout_s:.0f} s "
+                      "-- releasing the target")
+                changed = selector.release() or changed
+            elif link_ok and not link_was_ok:
+                print("remote: ground station connected")
+            link_was_ok = link_ok
+            for cmd in cmds:
+                if cmd.op == "reset_wall":
+                    print("remote: dropping the wall estimate -- re-acquiring on the next detection")
+                    tracker.reset()
+                elif cmd.op == "home":  # the selector already released the target
+                    print("remote: return home")
+                    home_requested = True
+                link.ack(cmd.seq, selector.results.get(cmd.seq, "ok"))
+            if changed:
                 # Switched, released or expired: hold, and plan to the new target from here.
                 target.reset()
                 if plan is not None and plan["purpose"] == "target":
@@ -273,8 +326,9 @@ def main():
                     plan = new_plan(new, "escape", tip + DEFAULT_RETREAT * wall.n)
 
             if (not at_home and (plan is None or plan["purpose"] != "home")
-                    and time.time() - last_tracked > args.home_after_s):
-                print(f"no tracked target for {args.home_after_s:.0f} s -- returning to home pose")
+                    and (home_requested or time.time() - last_tracked > args.home_after_s)):
+                if not home_requested:
+                    print(f"no tracked target for {args.home_after_s:.0f} s -- returning to home pose")
                 if selector.track is not None:
                     print(f"still waiting for target #{selector.track.id} (kept for "
                           f"{circles.max_age_s:.0f} s after it was last seen)")
@@ -291,6 +345,7 @@ def main():
                 else:
                     plan = new_plan(new, "home", None)
                     target.reset()
+            home_requested = False  # acted on above, or already home / on the way
 
             # --- step along the planned path, all joints together. Wait (resend the last
             # command) while the arm lags behind, so it can't fall off the checked path,
@@ -314,21 +369,42 @@ def main():
                 f"path: {plan['purpose'] + '/' + plan['kind'] if plan else 'hold'}")
             cv2.putText(color, status, (10, 110),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
-            cv2.imshow("Visual servo", color)
-            key = cv2.waitKey(1) & 0xFF
-            if key == 27:  # Esc
-                break
-            if key == ord("w"):
-                print("dropping the wall estimate -- re-acquiring on the next detection")
-                tracker.reset()
+            if link is not None:
+                cv2.putText(color, "link: ok -- click a circle in the ground station" if link_ok
+                            else "link: LOST" if link.last_heard is not None
+                            else "link: waiting for the ground station", (10, 135),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0) if link_ok else (0, 0, 255),
+                            2, cv2.LINE_AA)
+                # Right away after commands (their acks), else twice a second.
+                if cmds or now - t_status >= 0.5:
+                    t_status = now
+                    link.send_status(dict(
+                        selected=selector.track.id if selector.track is not None else None,
+                        target_visible=seen, visible=visible_ids(tracks),
+                        plan=plan["purpose"] if plan else "hold", wall=wall is not None))
+            if streamer is not None:
+                streamer.publish(color)
+            if args.display == "window":
+                cv2.imshow("Visual servo", color)
+                key = cv2.waitKey(1) & 0xFF
+                if key == 27:  # Esc
+                    break
+                if key == ord("w"):
+                    print("dropping the wall estimate -- re-acquiring on the next detection")
+                    tracker.reset()
 
         # Esc: step straight back to the saved home pose (not wall-aware), then quit.
         print("Esc -- returning to the home pose")
         move_to_home(robot, home=home, step_deg=args.max_step_deg)
     finally:
         pipeline.stop()
-        cv2.destroyAllWindows()
+        if args.display == "window":
+            cv2.destroyAllWindows()
         robot.disconnect()
+        if link is not None:
+            link.close()
+        if streamer is not None:
+            streamer.close()
 
 
 if __name__ == "__main__":

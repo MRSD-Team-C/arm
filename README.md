@@ -195,6 +195,48 @@ at first and check that the arm settles smoothly before you move it. Press
 quit, which also releases torque. Ctrl-C in the terminal quits without
 homing.
 
+**Remote operation (ground station)**
+
+When the arm's computer (e.g. a Jetson on a drone) has no screen, watch the
+video and pick the target from another computer. The servo loop still runs
+on the robot computer; the network only carries the video down and small
+commands up.
+
+```
+# robot computer (Jetson)
+python -m real.visual_servo --remote udp:5005 --stream-port 8080 --display none
+
+# operator's computer (needs only opencv-python + numpy)
+python -m real.ground_station --video http://<robot-ip>:8080/stream.mjpg --link udp:<robot-ip>:5005
+```
+
+Click a circle in the ground station window to follow it: the robot picks
+the circle nearest the click and draws it thick green, which confirms the
+selection. The status bar under the video shows the link state, the
+followed and visible IDs, and the result of each command.
+
+| Key (ground station) | Action |
+|---|---|
+| left click | follow the circle under the cursor |
+| digits + `Enter` | follow that ID (`0` + `Enter` releases) |
+| `r` | release the target (the arm holds, then returns home) |
+| `h` | release and return home now |
+| `w` | drop the wall estimate and re-acquire it |
+| `q` / `Esc` | quit the ground station (the robot releases the target, see below) |
+
+The ground station sends heartbeats twice a second. If the robot hears
+nothing for `--link-timeout-s` (default 3 s), it releases the target: the arm
+holds, then returns home after `--home-after-s`. With `--display none` there
+is no keyboard on the robot side; press `h`, wait for the arm to reach home,
+then press Ctrl-C (which quits without homing). Without `--display none` the
+local window and its keys still work alongside the ground station. The video
+stream can also be opened in a browser.
+
+The transport layer is separate from the servo loop: `real/remote_link.py`
+handles commands (UDP now) and `real/video_stream.py` handles video (MJPEG
+over HTTP now). A different radio link, such as Herelink (HDMI video, MAVLink
+commands), replaces only these layers.
+
 **Troubleshooting (`tools/`)**
 
 - `diagnose_shoulder_lift`: bounded lift stress test that logs load and
