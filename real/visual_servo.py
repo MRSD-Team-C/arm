@@ -73,8 +73,9 @@ CALIB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file_
 CALIB_PATH = os.path.join(CALIB_DIR, "camera_robot_calibration.json")
 
 # shoulder_lift/elbow_flex stalled short of target under the default gains
-# (P=16, I=0 -- no integral term to cancel gravity droop). Verified with
-# tune_shoulder_elbow_pid.py that P=30, I=6 tracks smoothly with no oscillation.
+# (P=16, I=0 -- no integral term to cancel gravity droop), and the defaults made
+# the tip shake near the target after long moves even more than P=30, I=6, D=32
+# did. Tuned per joint on the real arm (the two carry different loads).
 HEAVY_JOINTS_PID = {"shoulder_lift": (25, 15, 32), "elbow_flex": (20, 15, 32)}
 
 def main():
