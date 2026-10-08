@@ -67,25 +67,13 @@ mounted **above the arm looking down**, and one or more red circular targets.
 Plug the camera into a USB 3 port; over USB 2 the 30 fps color + depth modes
 are not available.
 
-**Workflow at a glance** (from the repo root, in the `lerobot` env):
+**Workflow at a glance**: run everything from the repo root in the `lerobot`
+env (`conda activate lerobot`).
 
-```
-conda activate lerobot
-cd ~/VisualServoing_ArmIK
-
-# 0. check the hardware (once per setup)
-python -m tools.realsense_viewer
-python -m so101.red_circle_detector       # IDs appear on each circle; type an ID + Enter to print its XYZ
-python -m real.print_current_pose
-python -m real.save_home_pose
-
-# 1-2. calibrate camera -> robot (after moving the camera or changing so101/camera_config.py)
-python -m real.collect_calibration_data   # keep only ONE red circle in view
-python -m real.calibrate_transform
-
-# 3. servo: arm goes home, you type a circle's ID + Enter, the arm tracks it
-python -m real.visual_servo
-```
+- Step 0, check the hardware: once per setup.
+- Steps 1–2, calibrate camera → robot: after moving the camera or changing
+  `so101/camera_config.py`.
+- Step 3, visual servoing: every run.
 
 **Step 0: check the hardware**
 
@@ -134,8 +122,13 @@ example a misread circle). Recollect in that case.
 ```
 python -m real.visual_servo [--max-step-deg 2] [--smoothing 0.3] [--max-jump-m 0.08]
                             [--clearance 0.03] [--standoff 0.01]
-                            [--home-after-s 3] [--keep-target-s 10]
+                            [--home-after-s 3] [--keep-target-s 10] [--single]
 ```
+
+With `--single` there is no ID selection: the largest red circle in view is
+tracked as soon as it is confirmed, and kept while it stays in view; another
+circle is picked only while it is hidden. The rest of this section describes
+the default (select-by-ID) mode.
 
 Typical session:
 
@@ -157,14 +150,10 @@ Controls (in the video window):
 | `w` | drop the wall estimate and re-acquire it through the target |
 | `Esc` | step straight back to home (not wall-aware), then quit |
 
-Selecting the target: every red circle in view is drawn with a persistent ID
-(`#1`, `#2`, ...). The arm stays at home until you type an ID and press
-`Enter` in the video window (`Backspace` edits the typed number); only that
-circle is then tracked. Typing another ID switches targets: the arm holds,
-re-fits the wall through the new circle and plans to it. `0` + `Enter`
-releases the target (the arm holds, then homes). If the selected circle is
-hidden, the arm holds and after `--home-after-s` (3 s) returns home, but the
-selection is kept: if the circle reappears near where it was within
+Each circle keeps its ID (`#1`, `#2`, ...) across frames. Switching targets
+re-fits the wall through the new circle before planning to it. If the selected
+circle is hidden, the arm holds and after `--home-after-s` (3 s) returns home,
+but the selection is kept: if the circle reappears near where it was within
 `--keep-target-s` (default 10 s), it keeps its ID and tracking resumes without
 re-entering it. After that the selection is cleared.
 

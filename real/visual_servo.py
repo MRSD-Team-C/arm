@@ -12,7 +12,11 @@ if the circle reappears near its last position within --keep-target-s
 (default 10 s) it keeps its ID and tracking resumes, otherwise the selection
 is cleared.
 
-Loop: detect circle (camera frame) -> transform to robot base frame -> plan a
+With --single there is no selection: the largest red circle in view is
+tracked as soon as it is confirmed, and kept while it stays in view; another
+circle is picked only while it is hidden (see real.servo_target).
+
+Loop: detect circles (camera frame) -> pick the target -> transform to robot base frame -> plan a
 wall-safe joint path to it (so101.wall_collision) -> step the arm along that
 path. If the circle is lost or no safe path is found, the arm holds its pose
 instead of jumping anywhere; if that lasts --home-after-s (default 3 s), it
@@ -41,14 +45,15 @@ Safety:
   moving the circle around.
 
 Controls (in the video window):
-  digits      type a target ID (Backspace deletes)
-  Enter       track the typed ID; 0 + Enter releases the target
+  digits      type a target ID (Backspace deletes)  [not with --single]
+  Enter       track the typed ID; 0 + Enter releases the target  [not with --single]
   w           drop the wall estimate and re-acquire it on the next detection
   Esc         step straight back to the home pose (not wall-aware), then quit
               (torque released on disconnect; Ctrl-C quits without homing)
 
     conda activate lerobot
-    python -m real.visual_servo
+    python -m real.visual_servo            # pick a target by ID
+    python -m real.visual_servo --single   # auto-track the largest circle
 """
 
 import argparse
@@ -62,10 +67,11 @@ import numpy as np
 from so101.camera_config import DETECTOR_KWARGS, start_camera
 from so101.ik import Chain
 from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
-from so101.red_circle_detector import CircleTracker, IdInput, RedCircleDetector, draw_tracks
+from so101.red_circle_detector import CircleTracker, RedCircleDetector
 from so101.wall_collision import (DEFAULT_RETREAT, ArmCollisionModel, WallTracker, arm_skeleton,
                                   densify, depth_to_points, plan_to_joints, plan_to_target)
 from real.home_pose import load_home, move_to_home
+from real.servo_target import LargestSelector, ManualSelector, TargetFilter
 
 PORT = "/dev/ttyACM0"
 ROBOT_ID = "my_awesome_follower_arm"
@@ -108,6 +114,8 @@ def main():
                    help="keep the selected circle's ID this long after it was last seen; if it "
                         "reappears near its last position in time, tracking resumes without "
                         "re-entering the ID (never shorter than --home-after-s)")
+    p.add_argument("--single", action="store_true",
+                   help="track only the largest red circle, automatically -- no IDs, no selection")
     args = p.parse_args()
 
     with open(CALIB_PATH) as f:
@@ -142,15 +150,12 @@ def main():
     # IDs outlive a short occlusion for as long as the arm holds before homing.
     circles = CircleTracker(gate_px=detector.consistency_px, confirm_frames=detector.consistency_frames,
                             max_age_s=max(args.keep_target_s, args.home_after_s))
-    id_input = IdInput()
-    selected_id = None
-    t_ids_print = 0.0
+    selector = LargestSelector() if args.single else ManualSelector()
 
     obs = robot.get_observation()
     q = np.radians([obs[f"{name}.pos"] for name in chain.names])
-    smoothed_target = chain.fk(q)[:3, 3].copy()
-    have_target = False
-    rejected = 0  # consecutive frames rejected by the jump gate
+    target = TargetFilter(args.smoothing, args.max_jump_m, args.jump_accept_frames,
+                          initial=chain.fk(q)[:3, 3])
     last_tracked = time.time()  # last time a wall-safe path was following the target
     at_home = True  # already at home: don't re-home until tracking resumes
     tracker = WallTracker(R, t)
@@ -168,6 +173,7 @@ def main():
 
     print("Tracking. Hold the circle still first and check the arm settles smoothly.")
     fps, t_prev = 0.0, time.time()
+    key = 0xFF  # key pressed during the previous frame (0xFF: none); the selector acts on it
     try:
         while True:
             frames = align.process(pipeline.wait_for_frames(5000))
@@ -180,21 +186,21 @@ def main():
             dets, _ = detector.detect_all(color, depth_m, intr)
             now = time.time()
             tracks = circles.update(dets, now)
-            if selected_id is not None and selected_id not in tracks:
-                # Expired IDs get reused by new circles, so never keep following a stale one.
-                print(f"target #{selected_id} gone for {circles.max_age_s:.0f} s -- selection cleared")
-                selected_id = None
-            trk = tracks.get(selected_id) if selected_id is not None else None
+            if selector.update(tracks, key, now):
+                # Switched, released or expired: hold, and plan to the new target from here.
+                target.reset()
+                if plan is not None and plan["purpose"] == "target":
+                    plan = None
+                if selector.track is not None:
+                    # The new circle may be on another surface: re-fit the wall through it.
+                    print(f"target #{selector.track.id} -- re-acquiring the wall through it")
+                    tracker.reset()
+            trk = selector.track
             seen = trk is not None and trk.visible and trk.det.xyz_m is not None
             det = trk.det if seen else None
 
             fps = 0.9 * fps + 0.1 / max(now - t_prev, 1e-6)
             t_prev = now
-            if selected_id is None and now - t_ids_print >= 1.0:
-                t_ids_print = now
-                visible = sorted(tid for tid, c in tracks.items() if c.visible)
-                print(f"no target selected -- type an ID + Enter in the video window. "
-                      f"visible IDs: {visible or 'none'}")
 
             # Always plan from where the arm actually is, not from the last command --
             # if the real motion can't keep up with the target (rate limit, gravity, an
@@ -223,53 +229,34 @@ def main():
 
             # --- target
             if seen:
-                raw_target = R @ np.array(det.xyz_m) + t
-                jump = np.linalg.norm(raw_target - smoothed_target) if have_target else 0.0
-                if jump > args.max_jump_m:
-                    rejected += 1
-                    if rejected >= args.jump_accept_frames:
-                        # Persistently far away: the target really moved, re-seed on it.
-                        print(f"detection jumped {jump:.3f} m for {rejected} frames -- accepting new target")
-                        have_target = False
-                if not have_target or jump <= args.max_jump_m:
-                    smoothed_target = (
-                        args.smoothing * raw_target + (1 - args.smoothing) * smoothed_target
-                        if have_target else raw_target
-                    )
-                    have_target = True
-                    rejected = 0
-
-                    if model is not None:
-                        goal = wall.project(smoothed_target) + args.standoff * wall.n
-                        tracking = plan is not None and plan["purpose"] == "target"
-                        done = tracking and plan["i"] >= len(plan["path"])
-                        moved = np.linalg.norm(goal - plan["goal"]) if tracking else np.inf
-                        if moved > (0.003 if done else args.replan_m):
-                            new = plan_to_target(chain, model, q, goal, q_home=q_home,
-                                                 q_prev_goal=plan["q_goal"] if tracking else None,
-                                                 rng=rng)
-                            if new is None:
-                                print(f"no wall-safe path to {goal.round(3)} -- "
-                                      + ("finishing the previous path" if tracking else "holding"))
-                            else:
-                                plan = new_plan(new, "target", goal)
-                                if new["kind"] != "direct":
-                                    print(f"planned {new['kind']} path ({len(plan['path'])} steps) "
-                                          "to avoid the wall")
-                                last_tracked, at_home = time.time(), False
-                        elif tracking:
+                if target.update(R @ np.array(det.xyz_m) + t) and model is not None:
+                    goal = wall.project(target.position) + args.standoff * wall.n
+                    tracking = plan is not None and plan["purpose"] == "target"
+                    done = tracking and plan["i"] >= len(plan["path"])
+                    moved = np.linalg.norm(goal - plan["goal"]) if tracking else np.inf
+                    if moved > (0.003 if done else args.replan_m):
+                        new = plan_to_target(chain, model, q, goal, q_home=q_home,
+                                             q_prev_goal=plan["q_goal"] if tracking else None,
+                                             rng=rng)
+                        if new is None:
+                            print(f"no wall-safe path to {goal.round(3)} -- "
+                                  + ("finishing the previous path" if tracking else "holding"))
+                        else:
+                            plan = new_plan(new, "target", goal)
+                            if new["kind"] != "direct":
+                                print(f"planned {new['kind']} path ({len(plan['path'])} steps) "
+                                      "to avoid the wall")
                             last_tracked, at_home = time.time(), False
-                        tip = chain.fk(q)[:3, 3]
-                        print(f"target={goal.round(3)}  tip={tip.round(3)}  "
-                              f"wall dist={wall.distance(tip):+.3f}")
-                else:
-                    print(f"detection jumped {jump:.3f} m -- ignoring as spurious")
+                    elif tracking:
+                        last_tracked, at_home = time.time(), False
+                    tip = chain.fk(q)[:3, 3]
+                    print(f"target={goal.round(3)}  tip={tip.round(3)}  "
+                          f"wall dist={wall.distance(tip):+.3f}")
             else:
-                # Target lost: the detector re-confirms it over several frames when it
+                # Target lost: the tracker re-confirms it over several frames when it
                 # comes back, so take its new position directly instead of gating it
                 # against a stale one (which would reject it forever if it moved).
-                have_target = False
-                rejected = 0
+                target.reset()
                 if plan is not None and plan["purpose"] == "target":
                     plan = None  # hold where we are; replan from here when it comes back
 
@@ -288,9 +275,9 @@ def main():
             if (not at_home and (plan is None or plan["purpose"] != "home")
                     and time.time() - last_tracked > args.home_after_s):
                 print(f"no tracked target for {args.home_after_s:.0f} s -- returning to home pose")
-                if selected_id is not None:
-                    print(f"still waiting for target #{selected_id} (kept for {circles.max_age_s:.0f} s "
-                          "after it was last seen)")
+                if selector.track is not None:
+                    print(f"still waiting for target #{selector.track.id} (kept for "
+                          f"{circles.max_age_s:.0f} s after it was last seen)")
                 if q_home is None:
                     new = None
                 elif model is not None:
@@ -303,7 +290,7 @@ def main():
                     last_tracked = time.time()  # retry after another home_after_s
                 else:
                     plan = new_plan(new, "home", None)
-                    have_target, rejected = False, 0
+                    target.reset()
 
             # --- step along the planned path, all joints together. Wait (resend the last
             # command) while the arm lags behind, so it can't fall off the checked path,
@@ -319,8 +306,8 @@ def main():
                     print("at home pose")
                     plan, at_home = None, True
 
-            draw_tracks(color, tracks, selected_id, id_input.buffer, fps)
-            cv2.putText(color, f"tracking target: {smoothed_target.round(3)}", (10, 85),
+            selector.draw(color, tracks, fps)
+            cv2.putText(color, f"tracking target: {target.position.round(3)}", (10, 85),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
             status = "wall: none (needs the target to acquire)" if wall is None else (
                 f"wall n={wall.n.round(2)} d={-wall.distance(np.zeros(3)):.3f}  "
@@ -334,27 +321,6 @@ def main():
             if key == ord("w"):
                 print("dropping the wall estimate -- re-acquiring on the next detection")
                 tracker.reset()
-            entered = id_input.feed(key)
-            if entered is not None:
-                visible = sorted(tid for tid, c in tracks.items() if c.visible)
-                if entered == 0:
-                    new_sel = None
-                    print("selection released -- holding, then home after "
-                          f"{args.home_after_s:.0f} s")
-                elif entered in tracks:
-                    new_sel = entered
-                else:
-                    new_sel = selected_id
-                    print(f"no circle with ID {entered} -- visible IDs: {visible or 'none'}")
-                if new_sel != selected_id:
-                    selected_id = new_sel
-                    have_target, rejected = False, 0
-                    if plan is not None and plan["purpose"] == "target":
-                        plan = None  # hold; plan to the new target from here
-                    if selected_id is not None:
-                        # The new circle may be on another surface: re-fit the wall through it.
-                        print(f"selected target #{selected_id} -- re-acquiring the wall through it")
-                        tracker.reset()
 
         # Esc: step straight back to the saved home pose (not wall-aware), then quit.
         print("Esc -- returning to the home pose")
