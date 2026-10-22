@@ -9,30 +9,31 @@ computer with --remote, then:
     python -m real.ground_station --video rtsp://192.168.42.129:8554/fpv_stream --link udp:192.168.144.20:5005
     # video over IP (visual_servo --stream-port 8080)
     python -m real.ground_station --video http://<robot-ip>:8080/stream.mjpg --link udp:<robot-ip>:5005
-    # with the SO-101 leader arm plugged in, for teleop (t)
+    # with the SO-101 leader arm plugged in, for teleop
     python -m real.ground_station --video rtsp://192.168.42.129:8554/fpv_stream --link udp:192.168.144.20:5005 --leader-port /dev/ttyACM0
 
-Controls (in the window):
-  s            start: the arm may follow a target from now on
-  x / h        stop: release the target and return home now (pick again only
-               after the next start)
-  left click   follow the circle under the cursor (the robot picks the nearest
-               circle and draws it thick green: that is the confirmation)
-  digits       type a circle ID (Backspace deletes); Enter follows it
-  r            release the target (the arm holds, then returns home; still started)
-  w            drop the wall estimate and re-acquire it
-  t            teleop (needs --leader-port, and start first): the arm follows the
-               leader arm -- slowly until it has caught up with it, then at full
-               speed. Hold the leader near the arm's pose shown in the video
-               before pressing t, and keep it still while the arm aligns.
-  a            back to auto: the arm holds, then returns home unless a circle is
-               clicked (x stops and sends it home now)
-  q / Esc      quit the ground station only -- the robot stops (target released,
-               arm home) once it stops hearing heartbeats (--link-timeout-s)
+Controls: buttons under the video (grayed out while they would be refused).
+  START        the arm may follow a target from now on
+  STOP         release the target and return home now (pick again only after
+               the next START)
+  TELEOP       (needs --leader-port, and START first) the arm follows the leader
+               arm -- slowly until it has caught up with it, then at full speed.
+               Hold the leader near the arm's pose shown in the video before
+               clicking, and keep it still while the arm aligns.
+  AUTO         (in teleop) back to targets: the arm holds, then returns home
+               unless a circle is picked (STOP sends it home now)
+  #1 #2 ...    follow that circle (one button per circle the robot sees)
+  RELEASE      drop the target (the arm holds, then returns home; still started)
+  RESET WALL   drop the wall estimate and re-acquire it
+  QUIT         quit the ground station only (also q / Esc) -- the robot stops
+               (target released, arm home) once it stops hearing heartbeats
+               (--link-timeout-s)
+  click on the video   follow the circle under the cursor (the robot picks the
+               nearest circle and draws it thick green: that is the confirmation)
 
-The status bar under the video shows the link (age of the last status from
-the robot), whether the arm is started, the followed and visible IDs, and each
-command's outcome ("not started": press s first; "rc stop": the RC switch
+The status lines under the buttons show the link (age of the last status from
+the robot), whether the arm is started, the followed and visible IDs, and the
+last command's outcome ("not started": START first; "rc stop": the RC switch
 says stop; "no leader arm data": the robot hears no leader frames). With
 --leader-port, the leader arm's angles are streamed to the robot all the time
 (~30 Hz; the robot uses them only in teleop), and the third line shows them.
@@ -48,7 +49,10 @@ import numpy as np
 from real.remote_link import open_ground_link
 
 WIN = "Ground station"
-BAR_H = 90           # status bar under the video
+UI_W = 1280          # bar layout width in px; scaled to the video's width
+BTN_H, BTN_PAD = 44, 10   # button row: button height, padding around and between buttons
+LINE_H = 26          # status text line height
+BAR_H = BTN_H + 2 * BTN_PAD + 3 * LINE_H + 6   # button row + 3 status lines
 LINK_STALE_S = 2.0   # status older than this: show the link as lost
 VIDEO_STALE_S = 1.0  # newest video frame older than this: show it as stale
 
@@ -91,9 +95,38 @@ class LatestFrameReader:
         self._thread.join(timeout=2 * self.timeout_ms / 1000)
 
 
-def _text(img, s, org, color, scale=0.55):
-    cv2.putText(img, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), 4, cv2.LINE_AA)
-    cv2.putText(img, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color, 1, cv2.LINE_AA)
+def _text(img, s, org, color, scale=0.55, thick=1):
+    cv2.putText(img, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), thick + 3, cv2.LINE_AA)
+    cv2.putText(img, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color, thick, cv2.LINE_AA)
+
+
+def _draw_buttons(bar, buttons, k, pressed=None):
+    """Draw `buttons` (dicts: label, color, enabled, active; "right": True packs it on
+    the right) in one row at the top of `bar`, sized for its width (k = width / UI_W).
+    Sets each button's "rect" (x0, y0, x1, y1) in bar pixels. `pressed`: label to
+    flash as just clicked."""
+    pad, h = round(BTN_PAD * k), round(BTN_H * k)
+    scale, thick = 0.6 * k, max(1, round(1.6 * k))
+    x_left, x_right = pad, bar.shape[1] - pad
+    for b in buttons:
+        (tw, _), _ = cv2.getTextSize(b["label"], cv2.FONT_HERSHEY_SIMPLEX, scale, thick)
+        w = max(tw + 2 * pad, round(70 * k))
+        if b.get("right"):
+            x_right -= w
+            x0 = x_right
+            x_right -= pad
+        else:
+            x0 = x_left
+            x_left += w + pad
+        b["rect"] = (x0, pad, x0 + w, pad + h)
+        fill = b["color"] if b["enabled"] else (70, 70, 70)
+        if b["label"] == pressed:
+            fill = tuple(min(255, c + 90) for c in fill)
+        cv2.rectangle(bar, b["rect"][:2], b["rect"][2:], fill, -1)
+        if b["active"]:
+            cv2.rectangle(bar, b["rect"][:2], b["rect"][2:], (255, 255, 255), max(2, round(3 * k)))
+        _text(bar, b["label"], (x0 + (w - tw) // 2, pad + (h + round(16 * k)) // 2),
+              (255, 255, 255) if b["enabled"] else (150, 150, 150), scale, thick)
 
 
 def main():
@@ -115,22 +148,37 @@ def main():
     reader = LatestFrameReader(args.video)
     cv2.namedWindow(WIN, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
 
-    ui = dict(size=None, click=None, last=None)  # video (w, h) shown; (x, y, t) of the last click; (seq, label)
+    # size: video (w, h) shown, None while there is none; click: (x, y, t) of the last click
+    # on the video; last: (seq, label) of the last command; buttons: this frame's, with
+    # their rects; bar_y: top of the bar in the window; pressed: (label, t) of the last
+    # button clicked; quit: the QUIT button was clicked
+    ui = dict(size=None, click=None, last=None, buttons=[], bar_y=None, pressed=None, quit=False)
 
     def send(op, label, **fields):
         ui["last"] = (link.send(op, **fields), label)
 
     def on_mouse(event, x, y, flags, param):
-        if event != cv2.EVENT_LBUTTONDOWN or ui["size"] is None:
+        if event != cv2.EVENT_LBUTTONDOWN:
+            return
+        if ui["bar_y"] is not None and y >= ui["bar_y"]:
+            for b in ui["buttons"]:
+                x0, y0, x1, y1 = b["rect"]
+                if x0 <= x < x1 and y0 <= y - ui["bar_y"] < y1 and b["enabled"]:
+                    ui["pressed"] = (b["label"], time.time())
+                    b["action"]()
+            return
+        if ui["size"] is None:
             return
         w, h = ui["size"]
-        if 0 <= x < w and 0 <= y < h:  # not on the status bar
+        if 0 <= x < w and 0 <= y < h:
             ui["click"] = (x, y, time.time())
             send("select_at", f"click ({x}, {y})", u=x / w, v=y / h)
 
     cv2.setMouseCallback(WIN, on_mouse)
 
-    typed = ""
+    def quit_():
+        ui["quit"] = True
+
     try:
         while True:
             now = time.time()
@@ -151,9 +199,47 @@ def main():
             if ui["click"] is not None and now - ui["click"][2] < 1.0:
                 cv2.drawMarker(frame, ui["click"][:2], (255, 0, 255), cv2.MARKER_CROSS, 30, 2)
 
-            # --- status bar
-            bar = np.zeros((BAR_H, frame.shape[1], 3), np.uint8)
+            # --- buttons, enabled from the robot's latest status
+            k = frame.shape[1] / UI_W
+            bar = np.zeros((round(BAR_H * k), frame.shape[1], 3), np.uint8)
             age = now - link.status_time if link.status_time is not None else None
+            st = status if age is not None and age <= LINK_STALE_S else {}
+            started = bool(st.get("started")) and st.get("rc") != "stop"
+            teleop_on = st.get("mode") == "teleop"
+            leader_ok = (streamer is not None and streamer.error is None and streamer.t is not None
+                         and now - streamer.t <= 0.5)
+            sel = st.get("selected")
+            ids = sorted(set(st.get("visible") or []) | ({sel} if sel is not None else set()))
+            buttons = [
+                dict(label="START", color=(0, 140, 0), enabled=True, active=started,
+                     action=lambda: send("start", "start")),
+                dict(label="STOP", color=(0, 0, 190), enabled=True, active=False,
+                     action=lambda: send("stop", "stop + home")),
+                dict(label="AUTO", color=(150, 110, 0), enabled=True, active=False,
+                     action=lambda: send("mode", "auto", mode="auto")) if teleop_on else
+                dict(label="TELEOP" if streamer is not None else "TELEOP (no leader)", color=(150, 110, 0),
+                     enabled=started and leader_ok, active=False,
+                     action=lambda: send("mode", "teleop", mode="teleop")),
+                *[dict(label=f"#{i}", color=(0, 110, 0), enabled=started and not teleop_on,
+                       active=i == sel, action=lambda i=i: send("select_id", f"select #{i}", id=i))
+                  for i in ids],
+                dict(label="RELEASE", color=(90, 90, 90), enabled=sel is not None, active=False,
+                     action=lambda: send("release", "release")),
+                dict(label="QUIT", color=(60, 60, 60), enabled=True, active=False, action=quit_,
+                     right=True),
+                dict(label="RESET WALL", color=(90, 90, 90), enabled=bool(st), active=False,
+                     action=lambda: send("reset_wall", "reset wall"), right=True),
+            ]
+            pressed = ui["pressed"][0] if ui["pressed"] and now - ui["pressed"][1] < 0.2 else None
+            _draw_buttons(bar, buttons, k, pressed)
+            ui["buttons"], ui["bar_y"] = buttons, frame.shape[0]
+
+            # --- status lines
+            y0, scale, thick = round((BTN_H + 2 * BTN_PAD) * k), 0.55 * k, max(1, round(k))
+
+            def line(i, s, color):
+                _text(bar, s, (round(10 * k), y0 + round((i * LINE_H + 18) * k)), color, scale, thick)
+
             if age is None:
                 line1, color1 = f"link: no status from {args.link} yet", (0, 0, 255)
             elif age > LINK_STALE_S:
@@ -164,27 +250,21 @@ def main():
                          f"#{sel}" + ("" if status.get("target_visible") else " (not visible)"))
                 arm = ("RC STOP" if status.get("rc") == "stop" else
                        f"TELEOP ({status.get('teleop')})" if status.get("mode") == "teleop" else
-                       "STARTED" if status.get("started") else "STOPPED (s to start)")
+                       "STARTED" if status.get("started") else "STOPPED (START to start)")
                 line1 = (f"link: ok  |  ARM: {arm}  |  target: {state}  |  "
                          f"visible: {status.get('visible') or 'none'}  |  path: {status.get('plan')}  |  "
                          f"wall: {'yes' if status.get('wall') else 'no'}")
                 color1 = ((0, 0, 255) if status.get("rc") == "stop" else
                           (255, 255, 0) if status.get("mode") == "teleop" else
                           (0, 255, 0) if status.get("started") else (0, 165, 255))
-            _text(bar, line1, (10, 24), color1)
+            line(0, line1, color1)
             if ui["last"] is not None:
                 seq, label = ui["last"]
-                if seq is None:  # not sent: refused here
-                    last = f"last: {label}"
-                else:
-                    result = link.results.get(seq, "sent..." if seq in link.pending() else "?")
-                    last = f"last: {label} -> {result}"
+                result = link.results.get(seq, "sent..." if seq in link.pending() else "?")
+                last = f"last: {label} -> {result}"
             else:
-                last = "s to start, then click a circle to follow it"
-            keys = "s start  x stop+home  r release  w wall  t teleop  a auto  q quit"
-            line2 = (f"{last}  |  id: {typed}_  |  {keys}" if typed else
-                     f"{last}  |  {keys}  digits+Enter by ID")
-            _text(bar, line2, (10, 50), (255, 255, 255))
+                last = "START, then click a circle (on the video or its # button) to follow it"
+            line(1, last, (255, 255, 255))
             if streamer is None:
                 line3, color3 = "leader arm: none (--leader-port for teleop)", (160, 160, 160)
             elif streamer.error is not None or streamer.t is None or now - streamer.t > 0.5:
@@ -193,37 +273,13 @@ def main():
                 line3 = (f"leader arm: {streamer.rate:.0f} Hz  "
                          + "  ".join(f"{x:+.0f}" for x in streamer.q))
                 color3 = (255, 255, 0) if status and status.get("mode") == "teleop" else (255, 255, 255)
-            _text(bar, line3, (10, 76), color3)
+            line(2, line3, color3)
             cv2.imshow(WIN, np.vstack([frame, bar]))
 
             key = cv2.waitKey(15) & 0xFF
-            if key in (ord("q"), 27) or cv2.getWindowProperty(WIN, cv2.WND_PROP_VISIBLE) < 1:
+            if (ui["quit"] or key in (ord("q"), 27)
+                    or cv2.getWindowProperty(WIN, cv2.WND_PROP_VISIBLE) < 1):
                 break
-            if ord("0") <= key <= ord("9"):
-                typed = (typed + chr(key))[:3]
-            elif key in (8, 127):  # Backspace / Delete
-                typed = typed[:-1]
-            elif key in (10, 13, 141) and typed:  # Enter, keypad Enter
-                tid, typed = int(typed), ""
-                if tid == 0:
-                    send("release", "release")
-                else:
-                    send("select_id", f"select #{tid}", id=tid)
-            elif key == ord("s"):
-                send("start", "start")
-            elif key in (ord("x"), ord("h")):
-                send("stop", "stop + home")
-            elif key == ord("r"):
-                send("release", "release")
-            elif key == ord("w"):
-                send("reset_wall", "reset wall")
-            elif key == ord("t"):
-                if streamer is None:
-                    ui["last"] = (None, "teleop: no leader arm (start with --leader-port)")
-                else:
-                    send("mode", "teleop", mode="teleop")
-            elif key == ord("a"):
-                send("mode", "auto", mode="auto")
     except KeyboardInterrupt:
         pass
     finally:

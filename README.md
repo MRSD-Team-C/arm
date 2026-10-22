@@ -211,42 +211,43 @@ python -m real.visual_servo --remote udp:5005 --stream-port 8080 --display none
 python -m real.ground_station --video http://<robot-ip>:8080/stream.mjpg --link udp:<robot-ip>:5005
 ```
 
-The arm starts at home, **stopped**: press `s` to start, then click a circle
-to follow it. The robot picks the circle nearest the click and draws it thick
+The arm starts at home, **stopped**: click **START**, then click a circle
+(on the video, or its `#ID` button) to follow it. The robot picks the circle nearest the click and draws it thick
 green, which confirms the selection. Clicking another circle switches
-targets. `x` stops: the target is released, the arm returns home now, and
-targets are refused (`not started`) until the next `s`. The status bar under
+targets. **STOP**: the target is released, the arm returns home now, and
+targets are refused (`not started`) until the next **START**. Every command
+is a button under the video, grayed out while the robot would refuse it. The status bar under
 the video shows the link, `ARM: STOPPED / STARTED / RC STOP`, the followed
 and visible IDs, and the result of each command.
 
-| Key (ground station) | Action |
+| Button (ground station) | Action |
 |---|---|
-| `s` | start: targets may be selected from now on |
-| `x` (or `h`) | stop: release the target and return home now |
-| left click | follow the circle under the cursor (only while started) |
-| digits + `Enter` | follow that ID (`0` + `Enter` releases) |
-| `r` | release the target (the arm holds, then returns home; still started) |
-| `w` | drop the wall estimate and re-acquire it |
-| `t` | teleop: the arm follows the leader arm (needs `--leader-port`; only while started) |
-| `a` | back to auto: the arm holds, then returns home unless a circle is clicked |
-| `q` / `Esc` | quit the ground station (the robot stops, see below) |
+| START | targets may be selected from now on |
+| STOP | release the target and return home now |
+| TELEOP | the arm follows the leader arm (needs `--leader-port`; only while started) |
+| AUTO | (in teleop) back to targets: the arm holds, then returns home unless a circle is picked |
+| `#1`, `#2`, ... | follow that circle (one button per visible circle; only while started) |
+| click on the video | follow the circle under the cursor (only while started) |
+| RELEASE | release the target (the arm holds, then returns home; still started) |
+| RESET WALL | drop the wall estimate and re-acquire it |
+| QUIT (or `q` / `Esc`) | quit the ground station (the robot stops, see below) |
 
 **Teleop (leader arm).** Plug the SO-101 leader arm into the operator's
 computer and pass its port: `--leader-port /dev/ttyACM0` (calibration:
 `calibration/lerobot/my_awesome_leader_arm.json`; this needs the `lerobot`
 env). The ground station then streams the leader's joint angles at 30 Hz,
-and `t` (after `s`) switches the arm to follow them, gripper included: first
+and **TELEOP** (after **START**) switches the arm to follow them, gripper included: first
 slowly (`--max-step-deg`) until it has caught up with the leader, then at up
-to `--teleop-step-deg` (default 4°) per tick. Before `t`, hold the leader
+to `--teleop-step-deg` (default 4°) per tick. Before **TELEOP**, hold the leader
 near the arm's pose and keep it still while the arm aligns. There is no wall
 avoidance in teleop: steer by the video. If the leader frames stop (leader
-unplugged) the arm holds; after `--link-timeout-s` that is a stop. `a` goes
-back to auto; `x` stops and sends the arm home now. Outside teleop the
+unplugged) the arm holds; after `--link-timeout-s` that is a stop. **AUTO**
+goes back to targets; **STOP** sends the arm home now. Outside teleop the
 gripper returns to its home opening.
 
 The ground station sends heartbeats twice a second. If the robot hears
 nothing for `--link-timeout-s` (default 3 s), that is a stop: target
-released, arm home, and a new `s` is needed once the link is back. Without a
+released, arm home, and a new **START** is needed once the link is back. Without a
 window on the robot side, stop it with SIGTERM (`docker stop`, or `kill`):
 the arm steps home, then the program quits. Ctrl-C quits without homing.
 
@@ -312,7 +313,7 @@ docker compose run -d --name arm-servo --rm servo
 docker logs -f arm-servo                   # optional
 ```
 
-The arm steps to the home pose and waits for `s` from the ground station:
+The arm steps to the home pose and waits for **START** from the ground station:
 
 ```
 # laptop
@@ -324,7 +325,7 @@ setting is on and a ground-station app (QGC / Solex) is running; its RTSP
 server often refuses every other connection, which the ground station rides
 out by reconnecting.
 
-**Stop.** `x` in the ground station sends the arm home and keeps it there.
+**Stop.** **STOP** in the ground station sends the arm home and keeps it there.
 To quit: `docker stop -t 60 arm-servo` (the arm steps home, then torque is
 released). Don't use `docker kill`: it skips the step home.
 
