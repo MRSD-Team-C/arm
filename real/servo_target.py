@@ -58,6 +58,7 @@ class ManualSelector(_Selector):
         self.hint_period_s = hint_period_s
         self.click_px = click_px
         self.click_radius_scale = click_radius_scale
+        self.remote = remote
         self.how_to_select = ("click a circle in the ground station, or type an ID + Enter in the video window"
                               if remote else "type an ID + Enter in the video window")
         self.results = {}  # seq -> outcome of each command handled by the latest update()
@@ -123,7 +124,9 @@ class ManualSelector(_Selector):
         return "ok"
 
     def draw(self, frame, tracks, fps):
-        draw_tracks(frame, tracks, self.track.id if self.track else None, self.id_input.buffer, fps)
+        # Remote: the ground station shows the selection; the video keeps only the circles.
+        draw_tracks(frame, tracks, self.track.id if self.track else None, self.id_input.buffer, fps,
+                    header=not self.remote)
 
 
 class LargestSelector(_Selector):

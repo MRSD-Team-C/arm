@@ -209,7 +209,8 @@ def main():
             leader_ok = (streamer is not None and streamer.error is None and streamer.t is not None
                          and now - streamer.t <= 0.5)
             sel = st.get("selected")
-            ids = sorted(set(st.get("visible") or []) | ({sel} if sel is not None else set()))
+            visible = set(st.get("visible") or [])
+            ids = sorted(visible | ({sel} if sel is not None else set()))
             buttons = [
                 dict(label="START", color=(0, 140, 0), enabled=True, active=started,
                      action=lambda: send("start", "start")),
@@ -220,8 +221,11 @@ def main():
                 dict(label="TELEOP" if streamer is not None else "TELEOP (no leader)", color=(150, 110, 0),
                      enabled=started and leader_ok, active=False,
                      action=lambda: send("mode", "teleop", mode="teleop")),
-                *[dict(label=f"#{i}", color=(0, 110, 0), enabled=started and not teleop_on,
-                       active=i == sel, action=lambda i=i: send("select_id", f"select #{i}", id=i))
+                # the followed circle while out of view: "#2 ?", gray
+                *[dict(label=f"#{i}" if i in visible else f"#{i} ?",
+                       color=(0, 110, 0) if i in visible else (90, 90, 90),
+                       enabled=started and not teleop_on, active=i == sel,
+                       action=lambda i=i: send("select_id", f"select #{i}", id=i))
                   for i in ids],
                 dict(label="RELEASE", color=(90, 90, 90), enabled=sel is not None, active=False,
                      action=lambda: send("release", "release")),
@@ -244,15 +248,12 @@ def main():
                 line1, color1 = f"link: no status from {args.link} yet", (0, 0, 255)
             elif age > LINK_STALE_S:
                 line1, color1 = f"link: LOST (last status {age:.1f} s ago)", (0, 0, 255)
-            else:
-                sel = status.get("selected")
-                state = ("none" if sel is None else
-                         f"#{sel}" + ("" if status.get("target_visible") else " (not visible)"))
+            else:  # the selected / visible circles are on the # buttons
                 arm = ("RC STOP" if status.get("rc") == "stop" else
-                       f"TELEOP ({status.get('teleop')})" if status.get("mode") == "teleop" else
+                       f"TELEOP ({status.get('teleop')}, max err {status.get('teleop_err')} deg)"
+                       if status.get("mode") == "teleop" else
                        "STARTED" if status.get("started") else "STOPPED (START to start)")
-                line1 = (f"link: ok  |  ARM: {arm}  |  target: {state}  |  "
-                         f"visible: {status.get('visible') or 'none'}  |  path: {status.get('plan')}  |  "
+                line1 = (f"link: ok  |  ARM: {arm}  |  path: {status.get('plan')}  |  "
                          f"wall: {'yes' if status.get('wall') else 'no'}")
                 color1 = ((0, 0, 255) if status.get("rc") == "stop" else
                           (255, 255, 0) if status.get("mode") == "teleop" else

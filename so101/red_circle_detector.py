@@ -277,11 +277,13 @@ def _dashed_circle(frame, c, r, color, thickness, dash_deg=15):
         cv2.ellipse(frame, c, (r, r), 0, a, a + dash_deg, color, thickness, cv2.LINE_AA)
 
 
-def draw_tracks(frame, tracks, selected_id, typed, fps):
+def draw_tracks(frame, tracks, selected_id, typed, fps, header=True):
     """Draw every visible tracked circle with its #ID (selected one thick green) and a selection header.
 
     `tracks` is CircleTracker.update()'s {id: Track}; a selected track that is
-    currently missing is drawn dashed gray at its last position.
+    currently missing is drawn dashed gray at its last position. header=False
+    leaves out the selection header and the type-an-ID prompt (when a ground
+    station shows the selection instead).
     """
     green, orange, gray, red = (0, 255, 0), (0, 165, 255), (160, 160, 160), (0, 0, 255)
     for tid, trk in sorted(tracks.items()):
@@ -299,6 +301,11 @@ def draw_tracks(frame, tracks, selected_id, typed, fps):
         label = f"#{tid}" + (f"  {d.depth_m:.2f}m" if d.depth_m is not None else "")
         _text(frame, label, (max(c[0] - r, 5), max(c[1] - r - 10, 20)), color, scale=0.8)
 
+    h, w = frame.shape[:2]
+    _text(frame, f"{fps:4.1f} fps", (w - 95, 28), (255, 255, 255))
+    cv2.drawMarker(frame, (w // 2, h // 2), (255, 0, 0), cv2.MARKER_CROSS, 20, 1)
+    if not header:
+        return
     visible = sorted(tid for tid, trk in tracks.items() if trk.visible)
     sel = tracks.get(selected_id) if selected_id is not None else None
     line2 = None
@@ -318,11 +325,8 @@ def draw_tracks(frame, tracks, selected_id, typed, fps):
     if line2:
         _text(frame, line2, (10, 55), color)
 
-    h, w = frame.shape[:2]
     prompt = f"select id: {typed}_" if typed else "type ID + Enter to select, 0 + Enter to release"
     _text(frame, prompt, (10, h - 15), (255, 255, 255))
-    _text(frame, f"{fps:4.1f} fps", (w - 95, 28), (255, 255, 255))
-    cv2.drawMarker(frame, (w // 2, h // 2), (255, 0, 0), cv2.MARKER_CROSS, 20, 1)
 
 
 # Full-FOV (16:9) modes, cheapest last, for when USB 2 bandwidth rejects the requested one.

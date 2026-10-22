@@ -514,28 +514,20 @@ def main():
             if not sent and grip_cmd != grip_was:
                 send(q_sent, grip_cmd)  # the arm holds its last command
 
+            # Remote: the ground station's status bar shows the state, the video only the circles.
             selector.draw(color, tracks, fps)
-            cv2.putText(color, f"tracking target: {target.position.round(3)}", (10, 85),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
-            status = "wall: none (needs the target to acquire)" if wall is None else (
-                f"wall n={wall.n.round(2)} d={-wall.distance(np.zeros(3)):.3f}  "
-                f"path: {plan['purpose'] + '/' + plan['kind'] if plan else 'hold'}")
-            cv2.putText(color, status, (10, 110),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
-            if link is not None:
-                cv2.putText(color, "link: ok" if link_ok
-                            else "link: LOST" if link.last_heard is not None
-                            else "link: waiting for the ground station", (10, 135),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0) if link_ok else (0, 0, 255),
-                            2, cv2.LINE_AA)
-            if link is not None or trigger is not None:
+            if link is None:
+                cv2.putText(color, f"tracking target: {target.position.round(3)}", (10, 85),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
+                status = "wall: none (needs the target to acquire)" if wall is None else (
+                    f"wall n={wall.n.round(2)} d={-wall.distance(np.zeros(3)):.3f}  "
+                    f"path: {plan['purpose'] + '/' + plan['kind'] if plan else 'hold'}")
+                cv2.putText(color, status, (10, 110),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
+            if link is None and trigger is not None:
                 arm, arm_color = (("ARM: RC STOP" + (f" ({rc_why})" if rc_why else ""), (0, 0, 255)) if not rc_ok
-                                  else (f"ARM: TELEOP -- {teleop.state} (max err {teleop.err:.0f} deg)",
-                                        (255, 255, 0)) if mode == "teleop"
-                                  else ("ARM: STARTED -- click a circle to follow it" if link else "ARM: STARTED",
-                                        (0, 255, 0)) if started
-                                  else ("ARM: STOPPED -- press s on the ground station to start", (0, 165, 255)))
-                cv2.putText(color, arm, (10, 160), cv2.FONT_HERSHEY_SIMPLEX, 0.6, arm_color, 2, cv2.LINE_AA)
+                                  else ("ARM: STARTED", (0, 255, 0)))
+                cv2.putText(color, arm, (10, 135), cv2.FONT_HERSHEY_SIMPLEX, 0.6, arm_color, 2, cv2.LINE_AA)
             if link is not None and (cmds or now - t_status >= 0.5):  # acks right away, else at 2 Hz
                 t_status = now
                 link.send_status(dict(
@@ -543,7 +535,8 @@ def main():
                     target_visible=seen, visible=visible_ids(tracks),
                     plan=plan["purpose"] if plan else "hold", wall=wall is not None,
                     started=started, rc="off" if trigger is None else "ok" if rc_ok else "stop",
-                    mode=mode, teleop=teleop.state if mode == "teleop" else None))
+                    mode=mode, teleop=teleop.state if mode == "teleop" else None,
+                    teleop_err=round(teleop.err) if mode == "teleop" else None))
             if streamer is not None:
                 streamer.publish(color)
             if raw_out is not None:
