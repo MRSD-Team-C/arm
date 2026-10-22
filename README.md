@@ -198,44 +198,47 @@ homing.
 **Remote operation (ground station)**
 
 When the arm's computer (e.g. a Jetson on a drone) has no screen, watch the
-video and pick the target from another computer. The servo loop still runs
-on the robot computer; the network only carries the video down and small
-commands up.
+video and command the arm from another computer. The servo loop still runs
+on the robot computer; the link only carries the video down and small
+commands up. Section 5 sets this up on the Jetson over Herelink; on a plain
+network (WiFi, Ethernet) it is:
 
 ```
-# robot computer (Jetson)
+# robot computer
 python -m real.visual_servo --remote udp:5005 --stream-port 8080 --display none
 
 # operator's computer (needs only opencv-python + numpy)
 python -m real.ground_station --video http://<robot-ip>:8080/stream.mjpg --link udp:<robot-ip>:5005
 ```
 
-Click a circle in the ground station window to follow it: the robot picks
-the circle nearest the click and draws it thick green, which confirms the
-selection. The status bar under the video shows the link state, the
-followed and visible IDs, and the result of each command.
+The arm starts at home, **stopped**: press `s` to start, then click a circle
+to follow it. The robot picks the circle nearest the click and draws it thick
+green, which confirms the selection. Clicking another circle switches
+targets. `x` stops: the target is released, the arm returns home now, and
+targets are refused (`not started`) until the next `s`. The status bar under
+the video shows the link, `ARM: STOPPED / STARTED / RC STOP`, the followed
+and visible IDs, and the result of each command.
 
 | Key (ground station) | Action |
 |---|---|
-| left click | follow the circle under the cursor |
+| `s` | start: targets may be selected from now on |
+| `x` (or `h`) | stop: release the target and return home now |
+| left click | follow the circle under the cursor (only while started) |
 | digits + `Enter` | follow that ID (`0` + `Enter` releases) |
-| `r` | release the target (the arm holds, then returns home) |
-| `h` | release and return home now |
+| `r` | release the target (the arm holds, then returns home; still started) |
 | `w` | drop the wall estimate and re-acquire it |
-| `q` / `Esc` | quit the ground station (the robot releases the target, see below) |
+| `q` / `Esc` | quit the ground station (the robot stops, see below) |
 
 The ground station sends heartbeats twice a second. If the robot hears
-nothing for `--link-timeout-s` (default 3 s), it releases the target: the arm
-holds, then returns home after `--home-after-s`. With `--display none` there
-is no keyboard on the robot side; press `h`, wait for the arm to reach home,
-then press Ctrl-C (which quits without homing). Without `--display none` the
-local window and its keys still work alongside the ground station. The video
-stream can also be opened in a browser.
+nothing for `--link-timeout-s` (default 3 s), that is a stop: target
+released, arm home, and a new `s` is needed once the link is back. Without a
+window on the robot side, stop it with SIGTERM (`docker stop`, or `kill`):
+the arm steps home, then the program quits. Ctrl-C quits without homing.
 
 The transport layer is separate from the servo loop: `real/remote_link.py`
-handles commands (UDP now) and `real/video_stream.py` handles video (MJPEG
-over HTTP now). A different radio link, such as Herelink (HDMI video, MAVLink
-commands), replaces only these layers.
+handles commands (UDP) and `real/video_stream.py` handles video (MJPEG over
+HTTP, or raw frames for the HDMI output). `tools/herelink_probe.py` measures a
+link's command latency and loss on its own.
 
 **Troubleshooting (`tools/`)**
 
@@ -243,3 +246,79 @@ commands), replaces only these layers.
   current, to tell a real stall apart from a communication problem.
 - `tune_shoulder_elbow_pid --p 24 --i 6`: try new gains on the two heavy
   joints. The change is temporary and resets on the next connect.
+
+## 5. Jetson + Herelink deployment
+
+The arm, its D435 and the Jetson ride on the drone; the operator's laptop is
+on the ground. The Jetson runs `visual_servo` in Docker with no desktop: the
+annotated video goes out of the Jetson's DisplayPort into the Herelink air
+unit's HDMI 1, and the ground station sends start / target / stop over the
+Herelink's Ethernet link.
+
+```
+D435 -USB3- Jetson: visual_servo (Docker) -raw frames, localhost:5600-> tools/hdmi_out.sh -DP->HDMI-> air unit HDMI 1
+                    visual_servo <-UDP 5005-- air unit Ethernet (5-pin to RJ45) <- radio ->
+ground unit (Herelink controller) -USB tethering-> laptop: real.ground_station
+```
+
+The VIO stack has priority on the Jetson: the D456 (serial 333422300181) and
+the FTDI cable to the flight controller (`/dev/ttyUSB0`, MAVROS) belong to VIO,
+and the arm's code refuses both. The arm's D435 is pinned by serial in
+`so101/camera_config.py` (`ARM_CAMERA_SERIAL` overrides it) and must run on
+USB 3: plug it straight into a Jetson port with a USB 3 cable (check:
+`tools.realsense_viewer --no-gui` says PASS; on USB 2 the camera fails with
+"Couldn't resolve requests").
+
+**Network (once per boot).** Herelink addresses: air unit 192.168.144.10,
+ground unit 192.168.144.11 (and 192.168.42.129 towards the laptop).
+
+```
+# Jetson (Ethernet to the air unit)
+sudo ip addr add 192.168.144.20/24 dev enP8p1s0
+sudo ip route replace 192.168.42.0/24 via 192.168.144.11
+
+# laptop: turn on USB tethering on the Herelink controller first, then
+sudo ip route add 192.168.144.0/24 via 192.168.42.129
+ping 192.168.144.20     # ~20 ms over the radio
+```
+
+The laptop's route is lost whenever tethering restarts (re-plugging the USB,
+or the controller sleeping): turn tethering back on and add it again.
+
+**Run.** On the Jetson, from `~/arm` (over SSH):
+
+```
+docker compose build servo                 # after every code change
+sudo systemctl stop gdm                    # free the display output (desktop is back after reboot,
+                                           #   or: sudo systemctl start gdm)
+nohup tools/hdmi_out.sh > /tmp/hdmi_out.log 2>&1 &   # video to DP -> Herelink; waits for visual_servo
+docker compose run -d --name arm-servo --rm servo
+docker logs -f arm-servo                   # optional
+```
+
+The arm steps to the home pose and waits for `s` from the ground station:
+
+```
+# laptop
+python -m real.ground_station --video rtsp://192.168.42.129:8554/fpv_stream --link udp:192.168.144.20:5005
+```
+
+The Herelink controller only serves the RTSP stream while its Video Sharing
+setting is on and a ground-station app (QGC / Solex) is running; its RTSP
+server often refuses every other connection, which the ground station rides
+out by reconnecting.
+
+**Stop.** `x` in the ground station sends the arm home and keeps it there.
+To quit: `docker stop -t 60 arm-servo` (the arm steps home, then torque is
+released). Don't use `docker kill`: it skips the step home.
+
+**RC emergency stop (optional).** With `ARM_MAVLINK_URL` set to the arm's own
+MAVLink endpoint, RC channel 8 (`--rc-channel`) is a master switch on top of
+the ground station: while it reads low, or the flight controller goes silent,
+the arm returns home and refuses targets; after it goes high again, the
+ground station has to start again. The endpoint must not be the VIO FTDI
+cable: give the arm its own Cube TELEM port, or forward MAVROS's link to a
+local UDP port. Check it on its own with
+`docker compose run --rm servo python -m real.mavlink_trigger`, then start
+the servo with `ARM_MAVLINK_URL=... docker compose run ...`.
+

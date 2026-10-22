@@ -96,6 +96,7 @@ def main():
                           cv2.WINDOW_FULLSCREEN if fullscreen else cv2.WINDOW_NORMAL)
 
     key, link_was_ok, t_status = 0xFF, False, 0.0
+    started = False  # the ground station's start allows selecting targets; stop or link loss revokes it
     last_cmd = None  # (text, time) of the latest command received, drawn for latency checks
     fps, t_prev, t0 = 0.0, time.time(), time.time()
     try:
@@ -115,20 +116,34 @@ def main():
             now = time.time()
             tracks = circles.update(dets, now)
 
-            cmds = link.poll()
-            selector.update(tracks, key, now, commands=cmds, frame_size=(color.shape[1], color.shape[0]))
+            # Same start / stop rules as visual_servo, minus the arm.
+            cmds, results, to_selector = link.poll(), {}, []
+            for cmd in cmds:
+                if cmd.op == "start":
+                    started = True
+                elif cmd.op in ("stop", "home"):
+                    started = False
+                    selector.release()
+                    print("remote: stop (demo: no arm to send home)")
+                elif cmd.op == "reset_wall":
+                    print("remote: reset_wall (demo: no wall)")
+                elif cmd.op in ("select_at", "select_id") and not started:
+                    results[cmd.seq] = "not started"
+                else:
+                    to_selector.append(cmd)
+            selector.update(tracks, key if started else 0xFF, now, commands=to_selector,
+                            frame_size=(color.shape[1], color.shape[0]))
             link_ok = link.link_ok(now)
             if link_was_ok and not link_ok:
                 print(f"LINK LOST: no word from the ground station for {args.link_timeout_s:.0f} s "
-                      "-- releasing the target")
+                      "-- stopping")
+                started = False
                 selector.release()
             elif link_ok and not link_was_ok:
                 print("remote: ground station connected")
             link_was_ok = link_ok
             for cmd in cmds:
-                result = selector.results.get(cmd.seq, "ok")
-                if cmd.op in ("home", "reset_wall"):
-                    print(f"remote: {cmd.op} (demo: no arm, nothing to do)")
+                result = results.get(cmd.seq, selector.results.get(cmd.seq, "ok"))
                 link.ack(cmd.seq, result)
                 last_cmd = (f"{cmd.op}" + (f" ({cmd.u:.2f}, {cmd.v:.2f})" if cmd.op == "select_at" else "")
                             + (f" #{cmd.id}" if cmd.op == "select_id" else "") + f" -> {result}", now)
@@ -137,7 +152,7 @@ def main():
                 link.send_status(dict(
                     selected=selector.track.id if selector.track is not None else None,
                     target_visible=selector.track is not None and selector.track.visible,
-                    visible=visible_ids(tracks), plan="demo", wall=False))
+                    visible=visible_ids(tracks), plan="demo", wall=False, started=started, rc="off"))
 
             fps = 0.9 * fps + 0.1 / max(now - t_prev, 1e-6)
             t_prev = now
@@ -149,6 +164,9 @@ def main():
             if last_cmd is not None:
                 cv2.putText(color, f"last command: {last_cmd[0]}  ({now - last_cmd[1]:.1f} s ago)", (10, 110),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
+            cv2.putText(color, "ARM: STARTED (demo, no arm)" if started
+                        else "ARM: STOPPED -- press s on the ground station to start", (10, 135),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0) if started else (0, 165, 255), 2, cv2.LINE_AA)
             clock = time.strftime("%H:%M:%S", time.localtime(now)) + f".{int(now * 1000) % 1000:03d}"
             cv2.putText(color, clock, (w - 330, h - 60), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (0, 0, 0), 8, cv2.LINE_AA)
             cv2.putText(color, clock, (w - 330, h - 60), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (255, 255, 255), 3, cv2.LINE_AA)

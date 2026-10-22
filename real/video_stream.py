@@ -1,17 +1,24 @@
-"""MJPEG-over-HTTP video stream of the annotated frames, for real.visual_servo's
-remote mode (watched with real.ground_station or any browser).
+"""Video outputs for real.visual_servo's annotated frames.
+
+MjpegServer: MJPEG over HTTP, watched with real.ground_station or any browser
+(over WiFi, or for debugging):
 
     http://<robot-ip>:<port>/stream.mjpg   (also served at /)
 
-publish() only keeps a reference copy of the newest frame; a background
-thread JPEG-encodes it, and only while someone is watching, so the control
+RawFrameServer: raw frames over local TCP for tools/hdmi_out.sh, which shows
+them on the HDMI/DP output (e.g. into a Herelink air unit) through GStreamer
+and DRM -- no JPEG, no desktop, scaling in hardware.
+
+publish() only keeps a reference copy of the newest frame, and only while
+someone is connected; background threads encode and send it, so the control
 loop never waits on encoding or on a slow client. Each client always gets the
-newest encoded frame: a client that falls behind skips frames instead of
-building up delay.
+newest frame: a client that falls behind skips frames instead of building up
+delay.
 
 Standard library + OpenCV only (no Flask needed on the robot computer).
 """
 
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -108,3 +115,64 @@ class MjpegServer:
             self._cond.notify_all()
         self._httpd.shutdown()
         self._httpd.server_close()
+
+
+class RawFrameServer:
+    """Raw BGRx frames (width * height * 4 bytes each, back to back, no header)
+    to every client of a TCP port, by default on localhost only. The reader must
+    know the frame size: real.visual_servo's is so101.camera_config.COLOR_MODE.
+    """
+
+    def __init__(self, port, host="127.0.0.1"):
+        self._cond = threading.Condition()
+        self._frame, self._frame_id = None, 0   # newest published frame (BGR)
+        self._clients = 0
+        self._closed = False
+        self._sock = socket.create_server((host, port))
+        self.port = self._sock.getsockname()[1]
+        threading.Thread(target=self._accept_loop, daemon=True).start()
+
+    def publish(self, frame):
+        """Offer the newest frame (BGR). Cheap: a copy only while a client is connected."""
+        with self._cond:
+            if self._clients == 0 or self._closed:
+                return
+            self._frame = frame.copy()
+            self._frame_id += 1
+            self._cond.notify_all()
+
+    def _accept_loop(self):
+        while True:
+            try:
+                conn, _ = self._sock.accept()
+            except OSError:
+                return  # closed
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn):
+        with self._cond:
+            self._clients += 1
+        sent = 0
+        try:
+            while True:
+                with self._cond:
+                    self._cond.wait_for(lambda: self._closed or self._frame_id != sent, timeout=1.0)
+                    if self._closed:
+                        return
+                    if self._frame_id == sent:
+                        continue
+                    frame, sent = self._frame, self._frame_id
+                conn.sendall(cv2.cvtColor(frame, cv2.COLOR_BGR2BGRA))
+        except OSError:
+            pass  # client went away
+        finally:
+            with self._cond:
+                self._clients -= 1
+            conn.close()
+
+    def close(self):
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+        self._sock.close()

@@ -1,0 +1,34 @@
+# Visual servo on the Jetson, driven from the ground station over Herelink (see
+# README, "Jetson + Herelink deployment"): commands on UDP 5005, annotated video as
+# raw frames on localhost:5600 for tools/hdmi_out.sh (HDMI/DP -> Herelink air unit).
+# The arm and camera are pinned by serial in real/visual_servo.py and
+# so101/camera_config.py. RC emergency stop: set ARM_MAVLINK_URL to the arm's own
+# MAVLink endpoint (never the VIO FTDI cable) before starting.
+#
+#   docker compose run -d --name arm-servo --rm servo   # start
+#   docker logs -f arm-servo      # optional: watch the output
+#   docker stop -t 60 arm-servo   # the arm steps home, then torque is released
+services:
+  servo:
+    image: so101-servo
+    build: .
+    # Never auto-start after boot: VIO has priority, and the operator must
+    # explicitly start the arm after its separate hardware is connected.
+    restart: "no"
+    init: true
+    stop_grace_period: 60s  # time for the arm to step home on SIGTERM
+    network_mode: host      # ground station UDP, localhost video, MAVLink over UDP
+    # The RealSense goes through V4L2 (/dev/video*) and USB, and re-enumerates when
+    # replugged; the serial ports are named by the host. Mounting /dev with
+    # privileged access is the simplest setup that survives all of that.
+    privileged: true
+    environment:
+      - ARM_MAVLINK_URL     # RC emergency stop endpoint; unset = no RC trigger
+      - ARM_CAMERA_SERIAL   # another arm camera than so101/camera_config.py's default
+    volumes:
+      - /dev:/dev
+      - /run/udev:/run/udev:ro
+      - ./calibration:/app/calibration  # per-arm calibration and home pose
+      # LeRobot's motor calibration, where every script looks for it by default
+      - ./calibration/lerobot:/root/.cache/huggingface/lerobot/calibration/robots/so_follower
+    command: [python, -m, real.visual_servo, --remote, "udp:5005", --video-out, "raw:5600", --display, none]

@@ -1,5 +1,6 @@
 """
-Live viewer for an Intel RealSense depth camera (tested with D435).
+Live viewer for an Intel RealSense depth camera (tested with D435), with a
+headless check for machines without a display (e.g. the Jetson).
 
 Shows the color stream side by side with a colorized depth stream that is
 aligned to the color frame, so pixel (u, v) means the same point in both.
@@ -9,19 +10,26 @@ Controls:
   s           save color PNG + raw depth .npy to ./captures/
   q / Esc     quit
 
+--no-gui checks the arm's camera (the D435) without a window: it streams in
+visual_servo's modes and prints PASS or FAIL.
+
 Usage:
   python -m tools.realsense_viewer
   python -m tools.realsense_viewer --width 1280 --height 720 --fps 30
   python -m tools.realsense_viewer --no-depth
+  python -m tools.realsense_viewer --no-gui
 """
 
 import argparse
 import os
+import sys
 import time
 
 import cv2
 import numpy as np
 import pyrealsense2 as rs
+
+from so101.camera_config import CAMERA_SERIAL, COLOR_MODE, DEPTH_MODE
 
 # USB 2 links cannot carry the larger modes, so try progressively cheaper ones.
 FALLBACK_MODES = [(640, 480, 30), (640, 480, 15), (640, 480, 6), (424, 240, 30), (424, 240, 15)]
@@ -33,6 +41,7 @@ def start_pipeline(width, height, fps, use_depth):
     for w, h, f in modes:
         pipeline = rs.pipeline()
         config = rs.config()
+        config.enable_device(CAMERA_SERIAL)
         config.enable_stream(rs.stream.color, w, h, rs.format.bgr8, f)
         if use_depth:
             config.enable_stream(rs.stream.depth, w, h, rs.format.z16, f)
@@ -46,6 +55,78 @@ def start_pipeline(width, height, fps, use_depth):
     raise RuntimeError(f"Could not start any stream mode: {last_err}")
 
 
+OK, FAIL = "OK  ", "FAIL"
+
+
+def info(dev, field):
+    return dev.get_info(field) if dev.supports(field) else "?"
+
+
+def list_devices():
+    devices = list(rs.context().query_devices())
+    print(f"RealSense devices found: {len(devices)}")
+    arm = None
+    for dev in devices:
+        serial = info(dev, rs.camera_info.serial_number)
+        role = "arm camera (tested)" if serial == CAMERA_SERIAL else "not the arm's camera (not opened)"
+        print(f"  - {info(dev, rs.camera_info.name):18s} serial={serial}  "
+              f"fw={info(dev, rs.camera_info.firmware_version)}  "
+              f"usb={info(dev, rs.camera_info.usb_type_descriptor)}  -> {role}")
+        if serial == CAMERA_SERIAL:
+            arm = dev
+    return arm
+
+
+def stream_test(color, depth, frames=30, timeout_ms=5000):
+    """Stream `frames` framesets (visual_servo waits 5000 ms); returns (ok, message)."""
+    pipeline = rs.pipeline()
+    config = rs.config()
+    config.enable_device(CAMERA_SERIAL)
+    if color:
+        config.enable_stream(rs.stream.color, color[0], color[1], rs.format.bgr8, color[2])
+    if depth:
+        config.enable_stream(rs.stream.depth, depth[0], depth[1], rs.format.z16, depth[2])
+    try:
+        pipeline.start(config)
+    except RuntimeError as e:
+        return False, f"could not start: {e}"
+    got = 0
+    try:
+        t0 = time.time()
+        while got < frames:
+            pipeline.wait_for_frames(timeout_ms)
+            got += 1
+        return True, f"{got}/{frames} framesets, {got / (time.time() - t0):.1f} fps"
+    except RuntimeError as e:
+        return False, f"{got}/{frames} framesets: {e}"
+    finally:
+        pipeline.stop()
+
+
+def check():
+    """Headless connection and stream check; returns the exit code."""
+    print(f"librealsense {rs.__version__}, arm camera serial {CAMERA_SERIAL}\n")
+    if list_devices() is None:
+        print(f"\n{FAIL} arm camera (serial {CAMERA_SERIAL}) not found. Check its USB cable.")
+        return 1
+
+    print("\nStream tests (visual_servo's modes):")
+    tests = [
+        (f"color {COLOR_MODE[0]}x{COLOR_MODE[1]}@{COLOR_MODE[2]}", COLOR_MODE, None),
+        (f"depth {DEPTH_MODE[0]}x{DEPTH_MODE[1]}@{DEPTH_MODE[2]}", None, DEPTH_MODE),
+        ("color + depth (visual_servo)", COLOR_MODE, DEPTH_MODE),
+    ]
+    passed = True
+    for name, color, depth in tests:
+        ok, msg = stream_test(color, depth)
+        passed &= ok
+        print(f"  {OK if ok else FAIL} {name}: {msg}")
+
+    print(f"\n{'PASS' if passed else 'FAIL'}: arm camera "
+          f"{'is ready for visual_servo' if passed else 'is not streaming correctly'}")
+    return 0 if passed else 1
+
+
 def main():
     parser = argparse.ArgumentParser(description="RealSense color/depth viewer")
     parser.add_argument("--width", type=int, default=640)
@@ -53,13 +134,19 @@ def main():
     parser.add_argument("--fps", type=int, default=30)
     parser.add_argument("--no-depth", action="store_true", help="stream color only")
     parser.add_argument("--max-depth", type=float, default=2.0, help="depth colormap range in meters")
+    parser.add_argument("--no-gui", action="store_true",
+                        help="no window: check the connection and visual_servo's stream modes instead")
     args = parser.parse_args()
+    if args.no_gui:
+        return check()
     use_depth = not args.no_depth
 
     ctx = rs.context()
-    devices = ctx.query_devices()
-    if len(devices) == 0:
-        raise SystemExit("No RealSense device found. Check the USB cable (use a USB 3 port if possible).")
+    devices = [d for d in ctx.query_devices()
+               if d.get_info(rs.camera_info.serial_number) == CAMERA_SERIAL]
+    if not devices:
+        raise SystemExit(f"Arm camera (serial {CAMERA_SERIAL}) not found. Check the USB cable "
+                         "(use a USB 3 port if possible).")
     dev = devices[0]
     print(f"Device: {dev.get_info(rs.camera_info.name)}  "
           f"serial={dev.get_info(rs.camera_info.serial_number)}  "
@@ -150,4 +237,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -6,14 +6,17 @@ reach the servo loop. Video goes separately (real.video_stream).
 
 Commands (Command.op):
   heartbeat    sent by the ground station every heartbeat_s; the robot side
-               releases the target when it stops hearing them (link_ok())
+               stops the arm when it stops hearing them (link_ok())
+  start        allow the arm to move: targets can be selected from now on
+  stop         release the target, return home now, and refuse targets until
+               the next start
   select_at    follow the circle at the normalized image point (u, v), 0-1 --
                a click, not an ID, so the ground side needs no detection
                metadata, only the video: the robot picks the nearest circle
                and highlights it in the video
   select_id    follow circle #id
-  release      stop following (the arm holds, then returns home)
-  home         release and return home now
+  release      stop following (the arm holds, then returns home); still started
+  home         same as stop (kept for older ground stations)
   reset_wall   drop the wall estimate (like `w` in the video window)
 
 Reliability: every command carries (sid, seq) -- sid is random per ground
@@ -50,7 +53,7 @@ import time
 from collections import OrderedDict
 from dataclasses import asdict, dataclass
 
-OPS = ("heartbeat", "select_at", "select_id", "release", "home", "reset_wall")
+OPS = ("heartbeat", "start", "stop", "select_at", "select_id", "release", "home", "reset_wall")
 MAX_DATAGRAM = 8192
 
 

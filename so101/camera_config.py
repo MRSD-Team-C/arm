@@ -6,7 +6,21 @@ is fit on points detected with these settings, so servoing with different
 ones silently degrades accuracy. Recalibrate after changing anything here.
 """
 
+import os
+
 import pyrealsense2 as rs
+
+# The arm's camera is the D435 above the arm. The drone also carries a D456 that
+# belongs to VIO, and without a serial librealsense opens whichever camera
+# enumerates first (the D456). Override with ARM_CAMERA_SERIAL for another D435.
+CAMERA_SERIAL = os.environ.get("ARM_CAMERA_SERIAL", "819112073090")
+VIO_CAMERA_SERIAL = "333422300181"
+
+if CAMERA_SERIAL == VIO_CAMERA_SERIAL:
+    raise RuntimeError(
+        f"RealSense {VIO_CAMERA_SERIAL} is reserved exclusively for VIO; "
+        "connect/configure the arm's separate shoulder camera"
+    )
 
 # Full-FOV 16:9 color for sharper circle centers; 848x480 depth is the D435's best
 # depth mode (1280x720 depth pushes Min-Z out to ~28 cm, too far for near targets).
@@ -26,6 +40,7 @@ def start_camera():
     """
     pipeline = rs.pipeline()
     config = rs.config()
+    config.enable_device(CAMERA_SERIAL)
     config.enable_stream(rs.stream.color, *COLOR_MODE[:2], rs.format.bgr8, COLOR_MODE[2])
     config.enable_stream(rs.stream.depth, *DEPTH_MODE[:2], rs.format.z16, DEPTH_MODE[2])
     profile = pipeline.start(config)

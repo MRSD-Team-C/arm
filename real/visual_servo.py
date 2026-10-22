@@ -50,24 +50,37 @@ Controls (in the video window):
   w           drop the wall estimate and re-acquire it on the next detection
   Esc         step straight back to the home pose (not wall-aware), then quit
               (torque released on disconnect; Ctrl-C quits without homing)
+  SIGTERM     same as Esc (`docker stop`, `systemctl stop`)
 
 Remote operation (robot computer without a screen, operator on another one):
-  --stream-port serves the annotated video as MJPEG (real.video_stream), and
-  --remote takes commands from real.ground_station (real.remote_link): click a
-  circle to follow it, release, return home, re-acquire the wall. The loop
-  itself is unchanged; only the selection input differs. If the ground station
-  goes silent for --link-timeout-s, the target is released (hold, then home).
-  --display none skips the local window (then Ctrl-C quits, without homing).
+  --remote takes commands from real.ground_station (real.remote_link). The arm
+  waits at home until the ground station sends start; then a click (or an ID)
+  picks the circle to follow, and stop releases it and returns home now, until
+  the next start. If the ground station goes silent for --link-timeout-s, that
+  is a stop too. The annotated video goes out with --video-out raw:PORT (raw
+  frames on localhost for tools/hdmi_out.sh, which shows them on the HDMI/DP
+  output, e.g. into a Herelink air unit) and/or --stream-port (MJPEG over
+  HTTP). --display none skips the local window; it is the default without a
+  display.
+
+Flight-controller trigger (--mavlink DEVICE, see real/mavlink_trigger.py): an
+RC switch (or MAV_CMD_USER_1) on top of everything else -- while it reads
+"stop", or the link to the flight controller drops, the arm returns home and
+refuses targets; once it reads "start" again, the ground station must send
+start again (without --remote, the trigger alone starts and stops the arm).
+MAVLink is opt-in through ARM_MAVLINK_URL or --mavlink; the VIO
+flight-controller cable is never used by this program.
 
     conda activate lerobot
     python -m real.visual_servo            # pick a target by ID
     python -m real.visual_servo --single   # auto-track the largest circle
-    python -m real.visual_servo --remote udp:5005 --stream-port 8080 --display none
+    python -m real.visual_servo --remote udp:5005 --video-out raw:5600 --display none
 """
 
 import argparse
 import json
 import os
+import signal
 import time
 
 import cv2
@@ -80,11 +93,15 @@ from so101.red_circle_detector import CircleTracker, RedCircleDetector
 from so101.wall_collision import (DEFAULT_RETREAT, ArmCollisionModel, WallTracker, arm_skeleton,
                                   densify, depth_to_points, plan_to_joints, plan_to_target)
 from real.home_pose import load_home, move_to_home
+from real.mavlink_trigger import FC_PORT, add_trigger_args, trigger_from_args
 from real.remote_link import open_command_link
 from real.servo_target import LargestSelector, ManualSelector, TargetFilter, visible_ids
-from real.video_stream import MjpegServer
+from real.video_stream import MjpegServer, RawFrameServer
 
-PORT = "/dev/ttyACM0"
+# The arm's motor bus by its USB serial number, so it can't swap with another
+# USB serial device; plain /dev/ttyACM0 where that board isn't plugged in.
+ARM_PORT = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B7A000362-if00"
+PORT = ARM_PORT if os.path.exists(ARM_PORT) else "/dev/ttyACM0"
 ROBOT_ID = "my_awesome_follower_arm"
 CALIB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "calibration")
 CALIB_PATH = os.path.join(CALIB_DIR, "camera_robot_calibration.json")
@@ -131,15 +148,34 @@ def main():
                    help="take target selection commands from real.ground_station over this link, "
                         "e.g. udp:5005 (listen on UDP port 5005)")
     p.add_argument("--link-timeout-s", type=float, default=3.0,
-                   help="with --remote: release the target when the ground station has been silent "
-                        "this long (it sends heartbeats twice a second)")
+                   help="with --remote: stop (release the target, return home) when the ground "
+                        "station has been silent this long (it sends heartbeats twice a second)")
     p.add_argument("--stream-port", type=int, default=None,
                    help="serve the annotated video as MJPEG at http://<this-host>:PORT/stream.mjpg")
-    p.add_argument("--display", choices=("window", "none"), default="window",
-                   help="none: no local video window (and no keyboard; Ctrl-C quits without homing)")
+    p.add_argument("--video-out", metavar="raw:PORT", default=None,
+                   help="send the annotated video as raw BGRx frames to localhost:PORT, for "
+                        "tools/hdmi_out.sh (HDMI/DP output without a desktop)")
+    p.add_argument("--display", choices=("window", "none"),
+                   default="window" if os.environ.get("DISPLAY") else "none",
+                   help="none: no local video window (and no keyboard; stop with SIGTERM or the "
+                        "ground station); the default without a display")
+    p.add_argument("--headless", dest="display", action="store_const", const="none",
+                   help="same as --display none")
+    p.add_argument("--port", default=PORT, help="serial port of the arm's motor bus")
+    p.add_argument("--mavlink", metavar="DEVICE", default=FC_PORT or None,
+                   help="only servo while the flight controller on this MAVLink connection "
+                        "allows it (serial device or pymavlink URL); set ARM_MAVLINK_URL for a "
+                        "default; the VIO FTDI cable is rejected")
+    add_trigger_args(p)
     args = p.parse_args()
     if args.remote and args.single:
         p.error("--remote picks the target from the ground station; it can't be combined with --single")
+    raw_port = None
+    if args.video_out:
+        kind, _, port = args.video_out.partition(":")
+        if kind != "raw" or not port.isdigit():
+            p.error(f"--video-out {args.video_out!r}: expected raw:PORT")
+        raw_port = int(port)
 
     with open(CALIB_PATH) as f:
         calib = json.load(f)
@@ -148,15 +184,19 @@ def main():
     # Open the ports before touching the hardware, so a port in use fails early.
     link = open_command_link(args.remote, args.link_timeout_s) if args.remote else None
     streamer = MjpegServer(args.stream_port) if args.stream_port else None
+    raw_out = RawFrameServer(raw_port) if raw_port else None
     if link is not None:
         print(f"remote: waiting for the ground station on {args.remote}")
     if streamer is not None:
         print(f"video: http://<this-host>:{streamer.port}/stream.mjpg")
+    if raw_out is not None:
+        print(f"video: raw BGRx frames on 127.0.0.1:{raw_out.port} (tools/hdmi_out.sh)")
+    trigger = trigger_from_args(args.mavlink, args) if args.mavlink else None
 
     chain = Chain()
 
     robot = SO101Follower(SO101FollowerConfig(
-        port=PORT,
+        port=args.port,
         id=ROBOT_ID,
         # Hard guard only: the path already limits each tick to max_step_deg, but the
         # driver clips relative to the *measured* position, and a joint sagging a
@@ -202,14 +242,28 @@ def main():
         return dict(path=densify(p["waypoints"], step), i=1, purpose=purpose, goal=goal,
                     q_goal=p["q_goal"], kind=p["kind"])
 
-    print("Tracking. Hold the circle still first and check the arm settles smoothly.")
+    # The arm may follow a target only while `started` (by the ground station's
+    # start; always without --remote) and `rc_ok` (the flight controller's
+    # trigger allows it; always without --mavlink). A stop from either side --
+    # or the ground link or the flight-controller link dropping -- releases the
+    # target and sends the arm home now.
+    started = link is None
+    rc_ok, rc_why = trigger is None, "no trigger"
+    stop = []  # set by Esc / SIGTERM: home, then quit
+    signal.signal(signal.SIGTERM, lambda *_: stop.append("SIGTERM"))
+    if link is not None:
+        print("At home. Waiting for start from the ground station.")
+    elif trigger is not None:
+        print(f"At home. Waiting for a start request on {args.mavlink}.")
+    else:
+        print("Tracking. Hold the circle still first and check the arm settles smoothly.")
     fps, t_prev = 0.0, time.time()
     key = 0xFF  # key pressed during the previous frame (0xFF: none); the selector acts on it
     link_was_ok = False  # the ground station was heard within --link-timeout-s last frame
-    home_requested = False  # remote "home": go home now instead of after --home-after-s
+    home_requested = False  # a stop: go home now instead of after --home-after-s
     t_status = 0.0
     try:
-        while True:
+        while not stop:
             frames = align.process(pipeline.wait_for_frames(5000))
             color_frame, depth_frame = frames.get_color_frame(), frames.get_depth_frame()
             if not color_frame or not depth_frame:
@@ -220,25 +274,57 @@ def main():
             dets, _ = detector.detect_all(color, depth_m, intr)
             now = time.time()
             tracks = circles.update(dets, now)
+
+            # --- start / stop: ground station commands, ground link, flight-controller trigger
+            changed = False
+
+            def stop_arm(why):
+                nonlocal started, home_requested, changed
+                print(f"{why} -- releasing the target and returning home")
+                changed = selector.release() or changed
+                started = link is None
+                home_requested = True
+
             cmds = link.poll() if link is not None else []
-            changed = selector.update(tracks, key, now, commands=cmds,
-                                      frame_size=(color.shape[1], color.shape[0]))
+            results, to_selector = {}, []
+            for cmd in cmds:
+                if cmd.op == "start":
+                    if not rc_ok:
+                        results[cmd.seq] = "rc stop"
+                        print(f"remote: start refused -- the flight controller says stop ({rc_why})")
+                    else:
+                        if not started:
+                            print("remote: START -- pick a target")
+                        started = True
+                elif cmd.op in ("stop", "home"):
+                    stop_arm("remote: STOP")
+                elif cmd.op == "reset_wall":
+                    print("remote: dropping the wall estimate -- re-acquiring on the next detection")
+                    tracker.reset()
+                elif cmd.op in ("select_at", "select_id") and not (started and rc_ok):
+                    results[cmd.seq] = "not started" if rc_ok else "rc stop"
+                else:
+                    to_selector.append(cmd)
+            changed = selector.update(tracks, key if started and rc_ok else 0xFF, now,
+                                      commands=to_selector,
+                                      frame_size=(color.shape[1], color.shape[0])) or changed
             link_ok = link is not None and link.link_ok(now)
             if link_was_ok and not link_ok:
-                print(f"LINK LOST: no word from the ground station for {args.link_timeout_s:.0f} s "
-                      "-- releasing the target")
-                changed = selector.release() or changed
+                stop_arm(f"LINK LOST: no word from the ground station for {args.link_timeout_s:.0f} s")
             elif link_ok and not link_was_ok:
                 print("remote: ground station connected")
             link_was_ok = link_ok
+            if trigger is not None:
+                requested, rc_why = trigger.poll()
+                if requested != rc_ok:
+                    rc_ok = requested
+                    if rc_ok:
+                        print(f"flight controller: start allowed ({rc_why})"
+                              + (" -- waiting for start from the ground station" if link else ""))
+                    else:
+                        stop_arm(f"flight controller: STOP ({rc_why})")
             for cmd in cmds:
-                if cmd.op == "reset_wall":
-                    print("remote: dropping the wall estimate -- re-acquiring on the next detection")
-                    tracker.reset()
-                elif cmd.op == "home":  # the selector already released the target
-                    print("remote: return home")
-                    home_requested = True
-                link.ack(cmd.seq, selector.results.get(cmd.seq, "ok"))
+                link.ack(cmd.seq, results.get(cmd.seq, selector.results.get(cmd.seq, "ok")))
             if changed:
                 # Switched, released or expired: hold, and plan to the new target from here.
                 target.reset()
@@ -249,7 +335,8 @@ def main():
                     print(f"target #{selector.track.id} -- re-acquiring the wall through it")
                     tracker.reset()
             trk = selector.track
-            seen = trk is not None and trk.visible and trk.det.xyz_m is not None
+            # Stopped: ignore the target, which also drops a path to it (--single re-picks one).
+            seen = trk is not None and trk.visible and trk.det.xyz_m is not None and started and rc_ok
             det = trk.det if seen else None
 
             fps = 0.9 * fps + 0.1 / max(now - t_prev, 1e-6)
@@ -370,42 +457,50 @@ def main():
             cv2.putText(color, status, (10, 110),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
             if link is not None:
-                cv2.putText(color, "link: ok -- click a circle in the ground station" if link_ok
+                cv2.putText(color, "link: ok" if link_ok
                             else "link: LOST" if link.last_heard is not None
                             else "link: waiting for the ground station", (10, 135),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0) if link_ok else (0, 0, 255),
                             2, cv2.LINE_AA)
-                # Right away after commands (their acks), else twice a second.
-                if cmds or now - t_status >= 0.5:
-                    t_status = now
-                    link.send_status(dict(
-                        selected=selector.track.id if selector.track is not None else None,
-                        target_visible=seen, visible=visible_ids(tracks),
-                        plan=plan["purpose"] if plan else "hold", wall=wall is not None))
+            if link is not None or trigger is not None:
+                arm, arm_color = (("ARM: RC STOP" + (f" ({rc_why})" if rc_why else ""), (0, 0, 255)) if not rc_ok
+                                  else ("ARM: STARTED -- click a circle to follow it" if link else "ARM: STARTED",
+                                        (0, 255, 0)) if started
+                                  else ("ARM: STOPPED -- press s on the ground station to start", (0, 165, 255)))
+                cv2.putText(color, arm, (10, 160), cv2.FONT_HERSHEY_SIMPLEX, 0.6, arm_color, 2, cv2.LINE_AA)
+            if link is not None and (cmds or now - t_status >= 0.5):  # acks right away, else at 2 Hz
+                t_status = now
+                link.send_status(dict(
+                    selected=selector.track.id if selector.track is not None else None,
+                    target_visible=seen, visible=visible_ids(tracks),
+                    plan=plan["purpose"] if plan else "hold", wall=wall is not None,
+                    started=started, rc="off" if trigger is None else "ok" if rc_ok else "stop"))
             if streamer is not None:
                 streamer.publish(color)
+            if raw_out is not None:
+                raw_out.publish(color)
             if args.display == "window":
                 cv2.imshow("Visual servo", color)
                 key = cv2.waitKey(1) & 0xFF
                 if key == 27:  # Esc
-                    break
+                    stop.append("Esc")
                 if key == ord("w"):
                     print("dropping the wall estimate -- re-acquiring on the next detection")
                     tracker.reset()
 
-        # Esc: step straight back to the saved home pose (not wall-aware), then quit.
-        print("Esc -- returning to the home pose")
+        # Esc / SIGTERM: step straight back to the saved home pose (not wall-aware), then quit.
+        print(f"{stop[0]} -- returning to the home pose")
         move_to_home(robot, home=home, step_deg=args.max_step_deg)
     finally:
         pipeline.stop()
         if args.display == "window":
             cv2.destroyAllWindows()
+        if trigger is not None:
+            trigger.close()
         robot.disconnect()
-        if link is not None:
-            link.close()
-        if streamer is not None:
-            streamer.close()
-
+        for out in (link, streamer, raw_out):
+            if out is not None:
+                out.close()
 
 if __name__ == "__main__":
     main()

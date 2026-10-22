@@ -2,23 +2,29 @@
 annotated camera video and pick the circle the arm should follow by clicking it.
 
 Runs on the operator's computer; needs only OpenCV + numpy (no lerobot, no
-RealSense). Start visual_servo on the robot computer with --remote and
---stream-port, then:
+RealSense). Start visual_servo on the robot computer with --remote, then:
 
+    # video over Herelink (robot HDMI/DP -> air unit -> ground unit RTSP)
+    python -m real.ground_station --video rtsp://192.168.42.129:8554/fpv_stream --link udp:192.168.144.20:5005
+    # video over IP (visual_servo --stream-port 8080)
     python -m real.ground_station --video http://<robot-ip>:8080/stream.mjpg --link udp:<robot-ip>:5005
 
 Controls (in the window):
+  s            start: the arm may follow a target from now on
+  x / h        stop: release the target and return home now (pick again only
+               after the next start)
   left click   follow the circle under the cursor (the robot picks the nearest
                circle and draws it thick green: that is the confirmation)
   digits       type a circle ID (Backspace deletes); Enter follows it
-  r            release the target (the arm holds, then returns home)
-  h            release and return home now
+  r            release the target (the arm holds, then returns home; still started)
   w            drop the wall estimate and re-acquire it
-  q / Esc      quit the ground station only -- the robot releases the target
-               once it stops hearing heartbeats (--link-timeout-s)
+  q / Esc      quit the ground station only -- the robot stops (target released,
+               arm home) once it stops hearing heartbeats (--link-timeout-s)
 
 The status bar under the video shows the link (age of the last status from
-the robot), the followed and visible IDs, and each command's outcome.
+the robot), whether the arm is started, the followed and visible IDs, and each
+command's outcome ("not started": press s first; "rc stop": the RC switch
+says stop).
 """
 
 import argparse
@@ -136,18 +142,23 @@ def main():
                 sel = status.get("selected")
                 state = ("none" if sel is None else
                          f"#{sel}" + ("" if status.get("target_visible") else " (not visible)"))
-                line1 = (f"link: ok  |  target: {state}  |  visible: {status.get('visible') or 'none'}  |  "
-                         f"arm: {status.get('plan')}  |  wall: {'yes' if status.get('wall') else 'no'}")
-                color1 = (0, 255, 0)
+                arm = ("RC STOP" if status.get("rc") == "stop" else
+                       "STARTED" if status.get("started") else "STOPPED (s to start)")
+                line1 = (f"link: ok  |  ARM: {arm}  |  target: {state}  |  "
+                         f"visible: {status.get('visible') or 'none'}  |  path: {status.get('plan')}  |  "
+                         f"wall: {'yes' if status.get('wall') else 'no'}")
+                color1 = ((0, 0, 255) if status.get("rc") == "stop" else
+                          (0, 255, 0) if status.get("started") else (0, 165, 255))
             _text(bar, line1, (10, 24), color1)
             if ui["last"] is not None:
                 seq, label = ui["last"]
                 result = link.results.get(seq, "sent..." if seq in link.pending() else "?")
                 last = f"last: {label} -> {result}"
             else:
-                last = "click a circle to follow it"
-            line2 = (f"{last}  |  id: {typed}_  |  r release  h home  w wall  q quit" if typed else
-                     f"{last}  |  r release  h home  w wall  digits+Enter by ID  q quit")
+                last = "s to start, then click a circle to follow it"
+            keys = "s start  x stop+home  r release  w wall  q quit"
+            line2 = (f"{last}  |  id: {typed}_  |  {keys}" if typed else
+                     f"{last}  |  {keys}  digits+Enter by ID")
             _text(bar, line2, (10, 50), (255, 255, 255))
             cv2.imshow(WIN, np.vstack([frame, bar]))
 
@@ -164,10 +175,12 @@ def main():
                     send("release", "release")
                 else:
                     send("select_id", f"select #{tid}", id=tid)
+            elif key == ord("s"):
+                send("start", "start")
+            elif key in (ord("x"), ord("h")):
+                send("stop", "stop + home")
             elif key == ord("r"):
                 send("release", "release")
-            elif key == ord("h"):
-                send("home", "home")
             elif key == ord("w"):
                 send("reset_wall", "reset wall")
     except KeyboardInterrupt:

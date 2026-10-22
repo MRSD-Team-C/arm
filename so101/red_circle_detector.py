@@ -35,6 +35,8 @@ import cv2
 import numpy as np
 import pyrealsense2 as rs
 
+from so101.camera_config import CAMERA_SERIAL
+
 
 @dataclass
 class Detection:
@@ -332,6 +334,7 @@ def start_pipeline(width, height, fps):
     for w, h, f in modes:
         pipeline = rs.pipeline()
         config = rs.config()
+        config.enable_device(CAMERA_SERIAL)
         config.enable_stream(rs.stream.color, w, h, rs.format.bgr8, f)
         config.enable_stream(rs.stream.depth, w, h, rs.format.z16, f)
         try:
