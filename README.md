@@ -227,7 +227,22 @@ and visible IDs, and the result of each command.
 | digits + `Enter` | follow that ID (`0` + `Enter` releases) |
 | `r` | release the target (the arm holds, then returns home; still started) |
 | `w` | drop the wall estimate and re-acquire it |
+| `t` | teleop: the arm follows the leader arm (needs `--leader-port`; only while started) |
+| `a` | back to auto: the arm holds, then returns home unless a circle is clicked |
 | `q` / `Esc` | quit the ground station (the robot stops, see below) |
+
+**Teleop (leader arm).** Plug the SO-101 leader arm into the operator's
+computer and pass its port: `--leader-port /dev/ttyACM0` (calibration:
+`calibration/lerobot/my_awesome_leader_arm.json`; this needs the `lerobot`
+env). The ground station then streams the leader's joint angles at 30 Hz,
+and `t` (after `s`) switches the arm to follow them, gripper included: first
+slowly (`--max-step-deg`) until it has caught up with the leader, then at up
+to `--teleop-step-deg` (default 4°) per tick. Before `t`, hold the leader
+near the arm's pose and keep it still while the arm aligns. There is no wall
+avoidance in teleop: steer by the video. If the leader frames stop (leader
+unplugged) the arm holds; after `--link-timeout-s` that is a stop. `a` goes
+back to auto; `x` stops and sends the arm home now. Outside teleop the
+gripper returns to its home opening.
 
 The ground station sends heartbeats twice a second. If the robot hears
 nothing for `--link-timeout-s` (default 3 s), that is a stop: target
@@ -237,7 +252,8 @@ the arm steps home, then the program quits. Ctrl-C quits without homing.
 
 The transport layer is separate from the servo loop: `real/remote_link.py`
 handles commands (UDP) and `real/video_stream.py` handles video (MJPEG over
-HTTP, or raw frames for the HDMI output). `tools/herelink_probe.py` measures a
+HTTP, or raw frames for the HDMI output); `real/teleop.py` reads the leader arm
+and turns its frames into follower commands. `tools/herelink_probe.py` measures a
 link's command latency and loss on its own.
 
 **Troubleshooting (`tools/`)**

@@ -18,6 +18,14 @@ Commands (Command.op):
   release      stop following (the arm holds, then returns home); still started
   home         same as stop (kept for older ground stations)
   reset_wall   drop the wall estimate (like `w` in the video window)
+  mode         "teleop": the arm follows the leader arm (real.teleop); "auto":
+               back to target following (only while started)
+
+Leader frames (op "leader") are the exception: the SO-101 leader arm's joint
+angles (deg; gripper 0-100), streamed by the ground station at ~30 Hz. They
+are fire-and-forget -- no seq, no ack, no resend: a lost frame is superseded
+by the next one. Each carries a counter n, and the robot side keeps only the
+newest (leader()), so a late, reordered frame never moves the arm backwards.
 
 Reliability: every command carries (sid, seq) -- sid is random per ground
 station run, seq counts up. The ground side resends a command until its seq
@@ -27,12 +35,15 @@ drops repeats of a (sid, seq) it already took.
 Transports implement two duck-typed interfaces, so a different link (e.g.
 MAVLink over Herelink) is a drop-in replacement registered in open_*_link():
 
-  robot side:   poll() -> [Command]   new commands since the last call (no heartbeats)
+  robot side:   poll() -> [Command]   new commands since the last call (no heartbeats,
+                                      no leader frames)
+                leader() -> LeaderFrame | None   newest leader frame (None before the first)
                 ack(seq, result)      record the outcome of a command for the next status
                 send_status(dict)     send status (+ "ack": {seq: result}) to the ground station
                 link_ok(now) -> bool  heard from the ground station within link_timeout_s
                 close()
   ground side:  send(op, **fields) -> seq
+                send_leader(q)        one leader frame (fire-and-forget, any thread)
                 tick(now)             resend unacked commands, send heartbeats
                 poll_status() -> dict | None   latest status (None before the first)
                 status_time           time the latest status arrived (None before the first)
@@ -47,13 +58,16 @@ network -- LAN / WiFi, or a radio that carries Ethernet.
 """
 
 import json
+import math
 import random
 import socket
 import time
 from collections import OrderedDict
 from dataclasses import asdict, dataclass
 
-OPS = ("heartbeat", "start", "stop", "select_at", "select_id", "release", "home", "reset_wall")
+OPS = ("heartbeat", "start", "stop", "select_at", "select_id", "release", "home", "reset_wall", "mode")
+MODES = ("auto", "teleop")
+LEADER_JOINTS = 6  # shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll, gripper
 MAX_DATAGRAM = 8192
 
 
@@ -65,6 +79,7 @@ class Command:
     u: float | None = None     # select_at: normalized column, 0 (left) - 1 (right)
     v: float | None = None     # select_at: normalized row, 0 (top) - 1 (bottom)
     id: int | None = None      # select_id
+    mode: str | None = None    # mode: "auto" | "teleop"
 
     def to_json(self):
         return json.dumps({k: val for k, val in asdict(self).items() if val is not None})
@@ -72,20 +87,45 @@ class Command:
     @classmethod
     def from_json(cls, data):
         """Parse and validate one message. Raises ValueError if it is not a valid command."""
-        try:
-            d = json.loads(data)
-            cmd = cls(op=d["op"], seq=int(d.get("seq", 0)), sid=int(d.get("sid", 0)))
-            if cmd.op not in OPS:
-                raise ValueError(f"unknown op {cmd.op!r}")
-            if cmd.op == "select_at":
-                cmd.u, cmd.v = float(d["u"]), float(d["v"])
-                if not (0.0 <= cmd.u <= 1.0 and 0.0 <= cmd.v <= 1.0):
-                    raise ValueError(f"select_at outside the image: ({cmd.u}, {cmd.v})")
-            elif cmd.op == "select_id":
-                cmd.id = int(d["id"])
-        except (KeyError, TypeError, AttributeError, json.JSONDecodeError) as e:
-            raise ValueError(f"bad command {data!r}: {e}") from e
-        return cmd
+        msg = parse_message(data)
+        if not isinstance(msg, cls):
+            raise ValueError(f"not a command: {data!r}")
+        return msg
+
+
+@dataclass
+class LeaderFrame:
+    q: list                    # joint angles, deg (gripper 0-100), in LEADER_JOINTS order
+    n: int = 0                 # counts up per frame within a ground station session
+    sid: int = 0
+    t: float | None = None     # arrival time on the robot side (not sent)
+
+
+def parse_message(data):
+    """Parse and validate one datagram: a Command or a LeaderFrame. Raises ValueError otherwise."""
+    try:
+        d = json.loads(data)
+        if d["op"] == "leader":
+            q = [float(x) for x in d["q"]]
+            if len(q) != LEADER_JOINTS or not all(math.isfinite(x) for x in q):
+                raise ValueError(f"leader frame needs {LEADER_JOINTS} finite angles")
+            return LeaderFrame(q=q, n=int(d["n"]), sid=int(d.get("sid", 0)))
+        cmd = Command(op=d["op"], seq=int(d.get("seq", 0)), sid=int(d.get("sid", 0)))
+        if cmd.op not in OPS:
+            raise ValueError(f"unknown op {cmd.op!r}")
+        if cmd.op == "select_at":
+            cmd.u, cmd.v = float(d["u"]), float(d["v"])
+            if not (0.0 <= cmd.u <= 1.0 and 0.0 <= cmd.v <= 1.0):
+                raise ValueError(f"select_at outside the image: ({cmd.u}, {cmd.v})")
+        elif cmd.op == "select_id":
+            cmd.id = int(d["id"])
+        elif cmd.op == "mode":
+            cmd.mode = d["mode"]
+            if cmd.mode not in MODES:
+                raise ValueError(f"unknown mode {cmd.mode!r}")
+    except (KeyError, TypeError, AttributeError, json.JSONDecodeError) as e:
+        raise ValueError(f"bad message {data!r}: {e}") from e
+    return cmd
 
 
 def _udp_socket():
@@ -112,6 +152,7 @@ class UdpCommandServer:
         self._sid = None           # its session; a new one (restarted ground station) resets _taken
         self._taken = set()        # seqs of the current session already returned by poll()
         self._acks = OrderedDict()  # seq -> result, the most recent keep_acks
+        self._leader = None        # newest LeaderFrame of the current session
 
     def poll(self):
         cmds = []
@@ -123,7 +164,7 @@ class UdpCommandServer:
             except OSError:  # e.g. ICMP port unreachable from a reply to a closed peer
                 continue
             try:
-                cmd = Command.from_json(data.decode("utf-8"))
+                cmd = parse_message(data.decode("utf-8"))
             except (ValueError, UnicodeDecodeError) as e:
                 print(f"remote: ignoring {e}")
                 continue
@@ -131,6 +172,11 @@ class UdpCommandServer:
             if cmd.sid != self._sid:
                 self._sid, self._taken = cmd.sid, set()
                 self._acks.clear()
+                self._leader = None
+            if isinstance(cmd, LeaderFrame):
+                if self._leader is None or cmd.n > self._leader.n:  # else late / reordered
+                    cmd.t, self._leader = self.last_heard, cmd
+                continue
             if cmd.op == "heartbeat":
                 continue
             if cmd.seq in self._taken:
@@ -138,6 +184,9 @@ class UdpCommandServer:
             self._taken.add(cmd.seq)
             cmds.append(cmd)
         return cmds
+
+    def leader(self):
+        return self._leader
 
     def ack(self, seq, result):
         self._acks[seq] = result
@@ -175,12 +224,21 @@ class UdpGroundClient:
         self._seq = 0
         self._pending = {}         # seq -> [Command, first sent, last sent]
         self._t_heartbeat = 0.0
+        self._leader_n = 0
 
     def _tx(self, cmd):
+        self._tx_raw(cmd.to_json())
+
+    def _tx_raw(self, text):
         try:
-            self.sock.send(cmd.to_json().encode("utf-8"))
+            self.sock.send(text.encode("utf-8"))
         except OSError:
             pass  # robot side not up yet / unreachable: the resend or heartbeat retries
+
+    def send_leader(self, q):
+        self._leader_n += 1
+        self._tx_raw(json.dumps(dict(op="leader", sid=self.sid, n=self._leader_n,
+                                     q=[round(float(x), 2) for x in q])))
 
     def send(self, op, **fields):
         self._seq += 1
@@ -292,12 +350,37 @@ def _self_test():
     settle()
     assert [(c.op, c.seq) for c in server.poll()] == [("release", seq2)]
 
+    # mode commands; leader frames are not commands, and only the newest one is kept
+    seq4 = client2.send("mode", mode="teleop")
+    client2.send_leader([1, 2, 3, 4, 5, 60])
+    client2.send_leader([2, 3, 4, 5, 6, 70])
+    settle()
+    assert [(c.op, c.mode) for c in server.poll()] == [("mode", "teleop")]
+    frame = server.leader()
+    assert frame.n == 2 and frame.q == [2, 3, 4, 5, 6, 70] and frame.t is not None, frame
+    raw = _udp_socket()
+    for bad in (b'{"op": "leader", "n": 1, "sid": %d, "q": [1, 2, 3, 4, 5, 6]}' % client2.sid,  # older
+                b'{"op": "leader", "n": 9, "sid": %d, "q": [1, 2, 3]}' % client2.sid,         # short
+                b'{"op": "leader", "n": 9, "sid": %d, "q": [1, 2, 3, 4, 5, NaN]}' % client2.sid,
+                b'{"op": "mode", "seq": 99, "sid": %d, "mode": "fly"}' % client2.sid):
+        raw.sendto(bad, ("127.0.0.1", server.port))
+    raw.close()
+    settle()
+    assert server.poll() == [] and server.leader().n == 2
+    server.ack(seq4, "ok")
+    # a restarted ground station drops the old session's leader frame
+    client3 = UdpGroundClient("127.0.0.1", server.port)
+    client3.tick()
+    settle()
+    server.poll()
+    assert server.leader() is None
+
     # an unacked command is given up
     seq3 = client.send("home")
     client.tick(time.time() + 1.5)
     assert client.results[seq3] == "timeout" and client.pending() == {}
 
-    for link in (server, client, client2):
+    for link in (server, client, client2, client3):
         link.close()
     print("remote_link self-test passed")
 

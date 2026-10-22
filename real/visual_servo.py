@@ -57,7 +57,14 @@ Remote operation (robot computer without a screen, operator on another one):
   waits at home until the ground station sends start; then a click (or an ID)
   picks the circle to follow, and stop releases it and returns home now, until
   the next start. If the ground station goes silent for --link-timeout-s, that
-  is a stop too. The annotated video goes out with --video-out raw:PORT (raw
+  is a stop too. The ground station can also switch to teleop (real.teleop):
+  the arm releases the target and follows the operator's SO-101 leader arm,
+  gripper included -- slowly at first (--max-step-deg) until it has caught up
+  with the leader, then at up to --teleop-step-deg per tick. No wall
+  avoidance in teleop: the operator steers clear by the video. If the leader
+  frames stop the arm holds, and after --link-timeout-s that is a stop. Back
+  in auto the arm holds, then returns home unless a target is picked. The
+  annotated video goes out with --video-out raw:PORT (raw
   frames on localhost for tools/hdmi_out.sh, which shows them on the HDMI/DP
   output, e.g. into a Herelink air unit) and/or --stream-port (MJPEG over
   HTTP). --display none skips the local window; it is the default without a
@@ -96,6 +103,7 @@ from real.home_pose import load_home, move_to_home
 from real.mavlink_trigger import FC_PORT, add_trigger_args, trigger_from_args
 from real.remote_link import open_command_link
 from real.servo_target import LargestSelector, ManualSelector, TargetFilter, visible_ids
+from real.teleop import GRIP_CAP, GRIP_STEP, TeleopFollower
 from real.video_stream import MjpegServer, RawFrameServer
 
 # The arm's motor bus by its USB serial number, so it can't swap with another
@@ -116,6 +124,9 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--max-step-deg", type=float, default=1.0,
                    help="max per-motor joint change per control tick along the planned path")
+    p.add_argument("--teleop-step-deg", type=float, default=4.0,
+                   help="teleop: max per-joint change per control tick while following the leader arm "
+                        "(--max-step-deg until it has caught up with it)")
     p.add_argument("--max-lag-deg", type=float, default=10.0,
                    help="pause advancing along the path while any joint is further than "
                         "this behind the last command")
@@ -198,11 +209,14 @@ def main():
     robot = SO101Follower(SO101FollowerConfig(
         port=args.port,
         id=ROBOT_ID,
-        # Hard guard only: the path already limits each tick to max_step_deg, but the
-        # driver clips relative to the *measured* position, and a joint sagging a
-        # degree or two under gravity would get clipped short and bend the arm off
-        # the checked path. Leave room for the lag the path executor tolerates.
-        max_relative_target=dict.fromkeys(chain.names, args.max_step_deg + args.max_lag_deg),
+        # Hard guard only: the path (teleop) already limits each tick to max_step_deg
+        # (teleop_step_deg), but the driver clips relative to the *measured* position,
+        # and a joint sagging a degree or two under gravity would get clipped short and
+        # bend the arm off the checked path. Leave room for the lag the path executor
+        # tolerates. The gripper goes with every command (the driver wants the same
+        # joints every time), with a cap of its own.
+        max_relative_target=dict.fromkeys(
+            chain.names, max(args.max_step_deg, args.teleop_step_deg) + args.max_lag_deg) | {"gripper": GRIP_CAP},
     ))
     robot.connect()
     with robot.bus.torque_disabled():
@@ -214,6 +228,7 @@ def main():
     home = load_home()
     move_to_home(robot, home=home, step_deg=args.max_step_deg)
     q_home = np.radians([home[f"{name}.pos"] for name in chain.names]) if home else None
+    grip_home = home.get("gripper.pos") if home else None
 
     pipeline, align, intr, depth_scale = start_camera()
 
@@ -225,6 +240,8 @@ def main():
 
     obs = robot.get_observation()
     q = np.radians([obs[f"{name}.pos"] for name in chain.names])
+    q_sent = q_home if q_home is not None else q  # last arm command (move_to_home's)
+    grip_cmd = float(obs["gripper.pos"])
     target = TargetFilter(args.smoothing, args.max_jump_m, args.jump_accept_frames,
                           initial=chain.fk(q)[:3, 3])
     last_tracked = time.time()  # last time a wall-safe path was following the target
@@ -241,6 +258,17 @@ def main():
     def new_plan(p, purpose, goal):
         return dict(path=densify(p["waypoints"], step), i=1, purpose=purpose, goal=goal,
                     q_goal=p["q_goal"], kind=p["kind"])
+
+    def send(q_arm, grip):
+        nonlocal q_sent
+        q_sent = q_arm
+        robot.send_action({f"{name}.pos": float(np.degrees(v)) for name, v in zip(chain.names, q_arm)}
+                          | {"gripper.pos": float(grip)})
+
+    # mode "teleop" (ground station only): the leader arm drives the arm instead of the target
+    mode = "auto"
+    teleop = TeleopFollower(np.degrees(chain.lower), np.degrees(chain.upper), args.teleop_step_deg,
+                            args.max_step_deg, args.max_lag_deg) if link is not None else None
 
     # The arm may follow a target only while `started` (by the ground station's
     # start; always without --remote) and `rc_ok` (the flight controller's
@@ -279,11 +307,12 @@ def main():
             changed = False
 
             def stop_arm(why):
-                nonlocal started, home_requested, changed
+                nonlocal started, home_requested, changed, mode
                 print(f"{why} -- releasing the target and returning home")
                 changed = selector.release() or changed
                 started = link is None
                 home_requested = True
+                mode = "auto"
 
             cmds = link.poll() if link is not None else []
             results, to_selector = {}, []
@@ -301,9 +330,26 @@ def main():
                 elif cmd.op == "reset_wall":
                     print("remote: dropping the wall estimate -- re-acquiring on the next detection")
                     tracker.reset()
-                elif cmd.op in ("select_at", "select_id") and not (started and rc_ok):
+                elif (cmd.op in ("select_at", "select_id") or cmd.mode == "teleop") and not (started and rc_ok):
                     results[cmd.seq] = "not started" if rc_ok else "rc stop"
-                else:
+                elif cmd.op in ("select_at", "select_id") and mode == "teleop":
+                    results[cmd.seq] = "teleop mode"
+                elif cmd.op == "mode" and cmd.mode == "teleop" and mode != "teleop":
+                    frame = link.leader()
+                    if frame is None or now - frame.t > args.link_timeout_s:
+                        results[cmd.seq] = "no leader arm data"
+                        print("remote: teleop refused -- no leader arm frames from the ground station")
+                    else:
+                        print("remote: TELEOP -- following the leader arm (slowly until caught up)")
+                        mode = "teleop"
+                        changed = selector.release() or changed
+                        plan, at_home = None, False
+                        teleop.engage(np.append(np.degrees(q_sent), grip_cmd))
+                elif cmd.op == "mode" and cmd.mode == "auto" and mode == "teleop":
+                    print(f"remote: AUTO -- holding; home in {args.home_after_s:.0f} s unless a target is picked")
+                    mode = "auto"
+                    last_tracked = time.time()
+                elif cmd.op != "mode":  # a mode we are already in: nothing to do
                     to_selector.append(cmd)
             changed = selector.update(tracks, key if started and rc_ok else 0xFF, now,
                                       commands=to_selector,
@@ -400,10 +446,23 @@ def main():
                 if plan is not None and plan["purpose"] == "target":
                     plan = None  # hold where we are; replan from here when it comes back
 
+            # --- teleop: the leader arm drives every joint, gripper included
+            sent = False
+            if mode == "teleop":
+                frame = link.leader()
+                if frame is None or now - frame.t > args.link_timeout_s:
+                    stop_arm(f"TELEOP: no leader arm frames for {args.link_timeout_s:.0f} s")
+                else:
+                    cmd6 = teleop.update(np.degrees(q), frame.q, now - frame.t)
+                    grip_cmd = cmd6[-1]
+                    send(np.radians(cmd6[:-1]), grip_cmd)
+                    sent = True
+
             # --- the wall came into the arm's clearance and nothing is moving it out
             # (no path, or the current one already finished): back off along the normal
+            # (not in teleop: the operator steers)
             idle = plan is None or plan["i"] >= len(plan["path"])
-            if model is not None and idle and model.violation(q) > 0:
+            if model is not None and idle and mode != "teleop" and model.violation(q) > 0:
                 tip = chain.fk(q)[:3, 3]
                 new = plan_to_target(chain, model, q, tip + DEFAULT_RETREAT * wall.n, rng=rng)
                 if new is None:
@@ -412,7 +471,7 @@ def main():
                     print("the wall moved into the arm's clearance -- backing away")
                     plan = new_plan(new, "escape", tip + DEFAULT_RETREAT * wall.n)
 
-            if (not at_home and (plan is None or plan["purpose"] != "home")
+            if (not at_home and mode != "teleop" and (plan is None or plan["purpose"] != "home")
                     and (home_requested or time.time() - last_tracked > args.home_after_s)):
                 if not home_requested:
                     print(f"no tracked target for {args.home_after_s:.0f} s -- returning to home pose")
@@ -434,6 +493,11 @@ def main():
                     target.reset()
             home_requested = False  # acted on above, or already home / on the way
 
+            # --- outside teleop the gripper goes back to its home opening, at teleop's rate
+            grip_was = grip_cmd
+            if mode != "teleop" and grip_home is not None:
+                grip_cmd += float(np.clip(grip_home - grip_cmd, -GRIP_STEP, GRIP_STEP))
+
             # --- step along the planned path, all joints together. Wait (resend the last
             # command) while the arm lags behind, so it can't fall off the checked path,
             # and don't send anything while this frame's wall fit failed (stale wall) --
@@ -442,11 +506,13 @@ def main():
                 i = plan["i"]
                 if i < len(plan["path"]) and np.max(np.abs(q - plan["path"][i - 1])) <= np.radians(args.max_lag_deg):
                     plan["i"] = i = i + 1
-                q_cmd = plan["path"][min(i, len(plan["path"])) - 1]
-                robot.send_action({f"{name}.pos": float(np.degrees(v)) for name, v in zip(chain.names, q_cmd)})
+                send(plan["path"][min(i, len(plan["path"])) - 1], grip_cmd)
+                sent = True
                 if plan["purpose"] == "home" and plan["i"] >= len(plan["path"]):
                     print("at home pose")
                     plan, at_home = None, True
+            if not sent and grip_cmd != grip_was:
+                send(q_sent, grip_cmd)  # the arm holds its last command
 
             selector.draw(color, tracks, fps)
             cv2.putText(color, f"tracking target: {target.position.round(3)}", (10, 85),
@@ -464,6 +530,8 @@ def main():
                             2, cv2.LINE_AA)
             if link is not None or trigger is not None:
                 arm, arm_color = (("ARM: RC STOP" + (f" ({rc_why})" if rc_why else ""), (0, 0, 255)) if not rc_ok
+                                  else (f"ARM: TELEOP -- {teleop.state} (max err {teleop.err:.0f} deg)",
+                                        (255, 255, 0)) if mode == "teleop"
                                   else ("ARM: STARTED -- click a circle to follow it" if link else "ARM: STARTED",
                                         (0, 255, 0)) if started
                                   else ("ARM: STOPPED -- press s on the ground station to start", (0, 165, 255)))
@@ -474,7 +542,8 @@ def main():
                     selected=selector.track.id if selector.track is not None else None,
                     target_visible=seen, visible=visible_ids(tracks),
                     plan=plan["purpose"] if plan else "hold", wall=wall is not None,
-                    started=started, rc="off" if trigger is None else "ok" if rc_ok else "stop"))
+                    started=started, rc="off" if trigger is None else "ok" if rc_ok else "stop",
+                    mode=mode, teleop=teleop.state if mode == "teleop" else None))
             if streamer is not None:
                 streamer.publish(color)
             if raw_out is not None:

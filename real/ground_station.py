@@ -1,13 +1,16 @@
 """Ground station for real.visual_servo's remote mode: watch the robot's
 annotated camera video and pick the circle the arm should follow by clicking it.
 
-Runs on the operator's computer; needs only OpenCV + numpy (no lerobot, no
-RealSense). Start visual_servo on the robot computer with --remote, then:
+Runs on the operator's computer; needs only OpenCV + numpy (no RealSense, and
+no lerobot unless a leader arm is used). Start visual_servo on the robot
+computer with --remote, then:
 
     # video over Herelink (robot HDMI/DP -> air unit -> ground unit RTSP)
     python -m real.ground_station --video rtsp://192.168.42.129:8554/fpv_stream --link udp:192.168.144.20:5005
     # video over IP (visual_servo --stream-port 8080)
     python -m real.ground_station --video http://<robot-ip>:8080/stream.mjpg --link udp:<robot-ip>:5005
+    # with the SO-101 leader arm plugged in, for teleop (t)
+    python -m real.ground_station --video rtsp://192.168.42.129:8554/fpv_stream --link udp:192.168.144.20:5005 --leader-port /dev/ttyACM0
 
 Controls (in the window):
   s            start: the arm may follow a target from now on
@@ -18,13 +21,21 @@ Controls (in the window):
   digits       type a circle ID (Backspace deletes); Enter follows it
   r            release the target (the arm holds, then returns home; still started)
   w            drop the wall estimate and re-acquire it
+  t            teleop (needs --leader-port, and start first): the arm follows the
+               leader arm -- slowly until it has caught up with it, then at full
+               speed. Hold the leader near the arm's pose shown in the video
+               before pressing t, and keep it still while the arm aligns.
+  a            back to auto: the arm holds, then returns home unless a circle is
+               clicked (x stops and sends it home now)
   q / Esc      quit the ground station only -- the robot stops (target released,
                arm home) once it stops hearing heartbeats (--link-timeout-s)
 
 The status bar under the video shows the link (age of the last status from
 the robot), whether the arm is started, the followed and visible IDs, and each
 command's outcome ("not started": press s first; "rc stop": the RC switch
-says stop).
+says stop; "no leader arm data": the robot hears no leader frames). With
+--leader-port, the leader arm's angles are streamed to the robot all the time
+(~30 Hz; the robot uses them only in teleop), and the third line shows them.
 """
 
 import argparse
@@ -37,7 +48,7 @@ import numpy as np
 from real.remote_link import open_ground_link
 
 WIN = "Ground station"
-BAR_H = 64           # status bar under the video
+BAR_H = 90           # status bar under the video
 LINK_STALE_S = 2.0   # status older than this: show the link as lost
 VIDEO_STALE_S = 1.0  # newest video frame older than this: show it as stale
 
@@ -89,9 +100,18 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--video", required=True, help="video URL, e.g. http://<robot-ip>:8080/stream.mjpg")
     p.add_argument("--link", required=True, help="command link, e.g. udp:<robot-ip>:5005")
+    p.add_argument("--leader-port", default=None,
+                   help="serial port of the SO-101 leader arm, for teleop (e.g. /dev/ttyACM0)")
+    p.add_argument("--leader-id", default=None,
+                   help="the leader arm's LeRobot calibration id (in calibration/lerobot/)")
+    p.add_argument("--leader-hz", type=float, default=30.0, help="leader frames sent per second")
     args = p.parse_args()
 
     link = open_ground_link(args.link)
+    streamer = None
+    if args.leader_port:
+        from real.teleop import LEADER_ID, LeaderArm, LeaderStreamer
+        streamer = LeaderStreamer(LeaderArm(args.leader_port, args.leader_id or LEADER_ID), link, args.leader_hz)
     reader = LatestFrameReader(args.video)
     cv2.namedWindow(WIN, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
 
@@ -143,23 +163,37 @@ def main():
                 state = ("none" if sel is None else
                          f"#{sel}" + ("" if status.get("target_visible") else " (not visible)"))
                 arm = ("RC STOP" if status.get("rc") == "stop" else
+                       f"TELEOP ({status.get('teleop')})" if status.get("mode") == "teleop" else
                        "STARTED" if status.get("started") else "STOPPED (s to start)")
                 line1 = (f"link: ok  |  ARM: {arm}  |  target: {state}  |  "
                          f"visible: {status.get('visible') or 'none'}  |  path: {status.get('plan')}  |  "
                          f"wall: {'yes' if status.get('wall') else 'no'}")
                 color1 = ((0, 0, 255) if status.get("rc") == "stop" else
+                          (255, 255, 0) if status.get("mode") == "teleop" else
                           (0, 255, 0) if status.get("started") else (0, 165, 255))
             _text(bar, line1, (10, 24), color1)
             if ui["last"] is not None:
                 seq, label = ui["last"]
-                result = link.results.get(seq, "sent..." if seq in link.pending() else "?")
-                last = f"last: {label} -> {result}"
+                if seq is None:  # not sent: refused here
+                    last = f"last: {label}"
+                else:
+                    result = link.results.get(seq, "sent..." if seq in link.pending() else "?")
+                    last = f"last: {label} -> {result}"
             else:
                 last = "s to start, then click a circle to follow it"
-            keys = "s start  x stop+home  r release  w wall  q quit"
+            keys = "s start  x stop+home  r release  w wall  t teleop  a auto  q quit"
             line2 = (f"{last}  |  id: {typed}_  |  {keys}" if typed else
                      f"{last}  |  {keys}  digits+Enter by ID")
             _text(bar, line2, (10, 50), (255, 255, 255))
+            if streamer is None:
+                line3, color3 = "leader arm: none (--leader-port for teleop)", (160, 160, 160)
+            elif streamer.error is not None or streamer.t is None or now - streamer.t > 0.5:
+                line3, color3 = f"leader arm: NOT READING ({streamer.error or 'no reading yet'})", (0, 0, 255)
+            else:
+                line3 = (f"leader arm: {streamer.rate:.0f} Hz  "
+                         + "  ".join(f"{x:+.0f}" for x in streamer.q))
+                color3 = (255, 255, 0) if status and status.get("mode") == "teleop" else (255, 255, 255)
+            _text(bar, line3, (10, 76), color3)
             cv2.imshow(WIN, np.vstack([frame, bar]))
 
             key = cv2.waitKey(15) & 0xFF
@@ -183,9 +217,19 @@ def main():
                 send("release", "release")
             elif key == ord("w"):
                 send("reset_wall", "reset wall")
+            elif key == ord("t"):
+                if streamer is None:
+                    ui["last"] = (None, "teleop: no leader arm (start with --leader-port)")
+                else:
+                    send("mode", "teleop", mode="teleop")
+            elif key == ord("a"):
+                send("mode", "auto", mode="auto")
     except KeyboardInterrupt:
         pass
     finally:
+        if streamer is not None:
+            streamer.close()
+            streamer.leader.close()
         reader.close()
         link.close()
         cv2.destroyAllWindows()

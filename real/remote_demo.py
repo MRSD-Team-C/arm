@@ -127,6 +127,8 @@ def main():
                     print("remote: stop (demo: no arm to send home)")
                 elif cmd.op == "reset_wall":
                     print("remote: reset_wall (demo: no wall)")
+                elif cmd.op == "mode":
+                    results[cmd.seq] = "no arm (demo)"
                 elif cmd.op in ("select_at", "select_id") and not started:
                     results[cmd.seq] = "not started"
                 else:
