@@ -1,12 +1,23 @@
 """
 AprilTag 36h11 detector that anchors a planar grid of contact points.
 
-The tag is the only physical target. Its pose is the 6D reference (position
-and orientation in the camera frame), and a square lattice in the tag plane
-is projected into the color image. Every grid point inherits the tag's
-orientation, so the gripper can approach it along the tag normal.
+Two tags on the same flat target localize it. The reference tag's pose is
+the 6D frame of the grid (position and orientation in the camera frame), and
+a square lattice in that plane is projected into the color image. Every grid
+point inherits the reference orientation, so the gripper can approach it
+along the tag normal.
 
-Tag frame, meters, origin at the tag center:
+The aux tag keeps the grid alive and steadier. Its offset in the reference
+frame is learned while both tags are visible and saved to --pair-file, so
+later runs start with it. Then:
+  both visible  pose solved from all 8 corners (steadier than one small tag)
+  one visible   pose from that tag alone (through the offset for the aux)
+  none visible  last pose held for --hold-s, drawn gray
+Both tags must lie flat on the same board; the offset is constrained to
+that plane. If a tag is moved on the board the joint fit stops matching
+and the offset is relearned automatically.
+
+Reference tag frame, meters, origin at the tag center:
   +X  left edge -> right edge of an upright tag
   +Y  bottom edge -> top edge
   +Z  out of the tag, toward the camera when the printed face is visible.
@@ -14,9 +25,9 @@ Tag frame, meters, origin at the tag center:
 Grid point (i, j) is at (i * spacing, j * spacing, 0) in that frame.
 Its camera position is R @ p + t, and its orientation is R.
 
-`--tag-size-mm` is the outer side of the black square. Pose distances scale
-with it. The spacing trackbar is millimeters in that same plane; a spacing
-equal to the tag size lands one tag-width apart on screen.
+`--tag-size-mm` is the outer side of the black square, the same for both
+tags. Pose distances scale with it. Spacing and radius are millimeters in
+the tag plane.
 
 Waypoints: clicking circles builds an ordered list of contact targets. Each
 one is a 6D gripper pose (gripper_frame_link, the IK tip):
@@ -38,9 +49,9 @@ Controls (video window):
 
 Usage:
   python -m so101.apriltag_grid
-  python -m so101.apriltag_grid --tag-size-mm 50
-  python -m so101.apriltag_grid --tag-id 0 --spacing-mm 120 --radius-mm 15
-  python -m so101.apriltag_grid --standoff-mm 30 --no-ik
+  python -m so101.apriltag_grid --ref-id 0 --aux-id 1
+  python -m so101.apriltag_grid --relearn            # after moving a tag on the board
+  python -m so101.apriltag_grid --spacing-mm 40 --radius-mm 8 --standoff-mm 30 --no-ik
 """
 
 import argparse
@@ -48,6 +59,7 @@ import json
 import math
 import os
 import time
+from collections import deque
 from dataclasses import dataclass
 
 import cv2
@@ -60,6 +72,7 @@ from so101.ik import Chain, ik
 CALIB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "calibration")
 CALIB_PATH = os.path.join(CALIB_DIR, "camera_robot_calibration.json")
 WAYPOINTS_PATH = os.path.join(CALIB_DIR, "grid_waypoints.json")
+PAIR_PATH = os.path.join(CALIB_DIR, "tag_pair.json")
 
 # Tool frame from tag frame: tool +Z into the surface, tool +X along tag +X.
 TOOL_FROM_TAG = np.diag([1.0, -1.0, -1.0])
@@ -244,6 +257,194 @@ class AprilTagDetector:
             found.append(TagPose(int(tag_id), px, rvec, tvec, R, err))
         found.sort(key=lambda p: -_quad_area(p.corners))
         return found
+
+
+def _planar_offset(ref, aux):
+    """Aux tag pose in the reference tag frame, flattened onto the tag plane: (x, y, yaw)."""
+    R = ref.R.T @ aux.R
+    t = ref.R.T @ (aux.tvec - ref.tvec)
+    return float(t[0]), float(t[1]), math.atan2(R[1, 0], R[0, 0])
+
+
+def _offset_transform(offset):
+    x, y, yaw = offset
+    return _rot_z(yaw), np.array([x, y, 0.0])
+
+
+@dataclass
+class Localization:
+    pose: TagPose | None      # reference-tag frame in the camera frame
+    source: str               # both | ref | aux | single | held | none
+    age_s: float = 0.0        # seconds since a tag was last seen, for "held"
+
+
+class TagPairLocalizer:
+    """Reference-tag pose from two coplanar tags on the same target.
+
+    The grid lives in the reference tag's frame. The aux tag's offset in that
+    frame is learned while both are visible (median over recent frames,
+    flattened onto the tag plane), and then:
+      both visible  one pose solved from all 8 corners (steadier than one tag)
+      ref only      the ref tag's own pose
+      aux only      the aux pose carried back through the learned offset
+      neither       the last pose, held for hold_s
+    """
+
+    MIN_SAMPLES = 15
+    MAX_NORMAL_DIFF_DEG = 25.0
+    MAX_SAMPLE_REPROJ_PX = 2.0
+    BAD_FRAMES_TO_RELEARN = 15
+
+    def __init__(self, tag_size_m, intr, ref_id=None, aux_id=None, hold_s=1.0,
+                 max_joint_reproj_px=2.5, pair_path=None):
+        self.tag_size_m = float(tag_size_m)
+        self.intr = intr
+        self.K = camera_matrix(intr)
+        self.ref_id, self.aux_id = ref_id, aux_id
+        self.hold_s = hold_s
+        self.max_joint_reproj_px = max_joint_reproj_px
+        self.pair_path = pair_path
+        self.offset = None                # (x, y, yaw) of aux in the ref frame
+        self._obj = tag_object_corners(self.tag_size_m)
+        self._samples = deque(maxlen=120)
+        self._bad = 0
+        self._last, self._last_t = None, None
+        self._saved_offset = None
+        if pair_path:
+            self._load(pair_path)
+
+    def _load(self, path):
+        try:
+            with open(path) as f:
+                doc = json.load(f)
+        except FileNotFoundError:
+            return
+        if abs(doc.get("tag_size_m", -1) - self.tag_size_m) > 1e-6:
+            print(f"ignoring {path}: saved for a {doc.get('tag_size_m', 0) * 1000:g} mm tag")
+            return
+        if (self.ref_id not in (None, doc["ref_id"])) or (self.aux_id not in (None, doc["aux_id"])):
+            print(f"ignoring {path}: saved for ref #{doc['ref_id']} / aux #{doc['aux_id']}")
+            return
+        o = doc["aux_in_ref"]
+        self.ref_id, self.aux_id = doc["ref_id"], doc["aux_id"]
+        self.offset = (o["x_m"], o["y_m"], math.radians(o["yaw_deg"]))
+        self._saved_offset = self.offset
+        print(f"loaded tag pair from {path}: ref #{self.ref_id}, aux #{self.aux_id} at "
+              f"({o['x_m'] * 1000:+.1f}, {o['y_m'] * 1000:+.1f}) mm, yaw {o['yaw_deg']:+.1f} deg")
+
+    def save(self):
+        if not self.pair_path or self.offset is None or self.offset == self._saved_offset:
+            return
+        x, y, yaw = self.offset
+        doc = {
+            "ref_id": self.ref_id,
+            "aux_id": self.aux_id,
+            "tag_size_m": self.tag_size_m,
+            "aux_in_ref": {"x_m": x, "y_m": y, "yaw_deg": math.degrees(yaw)},
+            "samples": len(self._samples),
+            "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+        os.makedirs(os.path.dirname(os.path.abspath(self.pair_path)), exist_ok=True)
+        with open(self.pair_path, "w") as f:
+            json.dump(doc, f, indent=2)
+        self._saved_offset = self.offset
+        print(f"saved tag pair offset to {self.pair_path}")
+
+    def _assign(self, ids):
+        if self.ref_id is not None and self.aux_id is not None:
+            return
+        if self.ref_id is None and self.aux_id is None:
+            if len(ids) >= 2:
+                self.ref_id, self.aux_id = ids[0], ids[1]
+                print(f"tag pair: ref #{self.ref_id} (grid frame), aux #{self.aux_id}. "
+                      f"Pass --ref-id/--aux-id to choose explicitly.")
+            return
+        known = self.ref_id if self.ref_id is not None else self.aux_id
+        others = [i for i in ids if i != known]
+        if others:
+            if self.ref_id is None:
+                self.ref_id = others[0]
+            else:
+                self.aux_id = others[0]
+            print(f"tag pair: ref #{self.ref_id} (grid frame), aux #{self.aux_id}")
+
+    def _learn(self, ref, aux):
+        if max(ref.reproj_px, aux.reproj_px) > self.MAX_SAMPLE_REPROJ_PX:
+            return
+        cos = float(np.clip(np.dot(ref.R[:, 2], aux.R[:, 2]), -1.0, 1.0))
+        if math.degrees(math.acos(cos)) > self.MAX_NORMAL_DIFF_DEG:
+            return
+        self._samples.append(_planar_offset(ref, aux))
+        if len(self._samples) < self.MIN_SAMPLES:
+            return
+        s = np.array(self._samples)
+        yaw0 = math.atan2(np.sin(s[:, 2]).mean(), np.cos(s[:, 2]).mean())
+        dyaw = np.angle(np.exp(1j * (s[:, 2] - yaw0)))
+        first = self.offset is None
+        self.offset = (float(np.median(s[:, 0])), float(np.median(s[:, 1])),
+                       yaw0 + float(np.median(dyaw)))
+        if first:
+            x, y, yaw = self.offset
+            print(f"learned aux #{self.aux_id} in ref #{self.ref_id} frame: "
+                  f"({x * 1000:+.1f}, {y * 1000:+.1f}) mm, yaw {math.degrees(yaw):+.1f} deg")
+            self.save()
+
+    def _joint(self, ref, aux):
+        R_off, t_off = _offset_transform(self.offset)
+        obj = np.vstack([self._obj, (R_off @ self._obj.T).T + t_off])
+        px = np.vstack([ref.corners, aux.corners])
+        res = estimate_pose(obj, distorted_to_pinhole(self.intr, px), self.K)
+        if res is None:
+            return None
+        rvec, tvec, R, err = res
+        return TagPose(self.ref_id, ref.corners, rvec, tvec, R, err)
+
+    def _from_aux(self, aux):
+        R_off, t_off = _offset_transform(self.offset)
+        R = aux.R @ R_off.T
+        t = aux.tvec - R @ t_off
+        rvec = cv2.Rodrigues(R)[0].reshape(3)
+        corners = project_points(self.intr, (R @ self._obj.T).T + t)
+        return TagPose(self.ref_id, corners, rvec, t, R, aux.reproj_px)
+
+    def update(self, poses, now=None):
+        now = time.time() if now is None else now
+        by_id = {p.id: p for p in poses}
+        self._assign(sorted(by_id))
+
+        if self.ref_id is None or self.aux_id is None:
+            pose = by_id.get(self.ref_id) if self.ref_id is not None else (poses[0] if poses else None)
+            return self._result(pose, "single", now)
+
+        ref, aux = by_id.get(self.ref_id), by_id.get(self.aux_id)
+        if ref is not None and aux is not None:
+            self._learn(ref, aux)
+
+        pose, source = None, "none"
+        if ref is not None and aux is not None and self.offset is not None:
+            pose, source = self._joint(ref, aux), "both"
+            if pose is None or pose.reproj_px > self.max_joint_reproj_px:
+                self._bad += 1
+                if self._bad >= self.BAD_FRAMES_TO_RELEARN:
+                    print("tags no longer match the learned offset (did one move?): relearning")
+                    self.offset, self._bad = None, 0
+                    self._samples.clear()
+                pose, source = ref, "ref"
+            else:
+                self._bad = 0
+        elif ref is not None:
+            pose, source = ref, "ref"
+        elif aux is not None and self.offset is not None:
+            pose, source = self._from_aux(aux), "aux"
+        return self._result(pose, source, now)
+
+    def _result(self, pose, source, now):
+        if pose is not None:
+            self._last, self._last_t = pose, now
+            return Localization(pose, source)
+        if self._last is not None and now - self._last_t <= self.hold_s:
+            return Localization(self._last, "held", now - self._last_t)
+        return Localization(None, "none")
 
 
 def make_lattice(half, spacing_m):
@@ -483,14 +684,30 @@ def _in_frame(uv, w, h, margin=4):
     return np.isfinite(uv).all() and margin <= uv[0] < w - margin and margin <= uv[1] < h - margin
 
 
-def draw_tags(frame, poses, selected_id):
+def draw_tags(frame, poses, selected_id, aux_id=None, estimated=None):
+    """Outline detected tags: reference green, aux cyan, others orange.
+
+    `estimated` is a reference TagPose that was not detected this frame
+    (carried from the aux tag or held); its outline is drawn gray.
+    """
+    h, w = frame.shape[:2]
+    if estimated is not None:
+        poly = _poly(estimated.corners, w, h)
+        if poly is not None:
+            cv2.polylines(frame, [poly], True, (160, 160, 160), 2, cv2.LINE_AA)
+            org = tuple(poly[0, 0])
+            _text(frame, f"ref #{estimated.id} (hidden)", (int(org[0]), int(org[1]) - 6), (200, 200, 200), 0.5)
     for pose in poses:
-        color = (0, 255, 0) if pose.id == selected_id else (0, 140, 255)
+        if pose.id == selected_id:
+            color, label = (0, 255, 0), f"ref #{pose.id}"
+        elif pose.id == aux_id:
+            color, label = _CYAN, f"aux #{pose.id}"
+        else:
+            color, label = (0, 140, 255), f"#{pose.id}"
         poly = np.round(pose.corners).astype(np.int32).reshape(-1, 1, 2)
         cv2.polylines(frame, [poly], True, color, 2, cv2.LINE_AA)
-        if pose.id != selected_id:
-            org = tuple(np.round(pose.corners[0]).astype(int))
-            _text(frame, f"#{pose.id}", org, color, 0.6)
+        org = tuple(np.round(pose.corners[0]).astype(int))
+        _text(frame, label, (int(org[0]), int(org[1]) - 6), color, 0.5)
 
 
 def draw_grid(frame, grid, waypoints):
@@ -558,28 +775,36 @@ def _labels_fit(points, min_px=26):
     return float(np.hypot(*(origin - neighbor))) >= min_px
 
 
-def draw_hud(frame, pose, others, grid, fps, tag_size_mm, rows, want_id, calibrated):
-    """`rows` is [(order, ContactPose, Reach or None)] for the waypoint list."""
+_SOURCE_TEXT = {
+    "both": ("both tags", (0, 255, 0)),
+    "ref": ("ref tag only", (0, 220, 255)),
+    "aux": ("aux tag only", (0, 220, 255)),
+    "single": ("one tag, pair not set up", (0, 220, 255)),
+    "held": ("tags hidden, holding last pose", (160, 160, 160)),
+}
+
+
+def draw_hud(frame, pose, others, grid, fps, tag_size_mm, rows, status, calibrated):
+    """`rows` is [(order, ContactPose, Reach or None)] for the waypoint list.
+    `status` is a Localization.source key, or a message to show when pose is None.
+    """
     h, w = frame.shape[:2]
     if pose is None:
         seen = ", ".join(f"#{p.id}" for p in others) or "none"
-        if want_id is None:
-            head = f"tag36h11: none   (visible: {seen})"
-        else:
-            head = f"tag #{want_id} not visible   (visible: {seen})"
-        _text(frame, head, (10, 28), (0, 0, 255), 0.6)
+        _text(frame, f"{status}   (visible: {seen})", (10, 28), (0, 0, 255), 0.6)
     else:
         t = pose.tvec
         normal = pose.R[:, 2]
         roll, pitch, yaw = (math.degrees(a) for a in matrix_to_rpy(pose.R))
+        label, color = _SOURCE_TEXT.get(status, (status, (0, 255, 0)))
         _text(frame,
-              f"tag #{pose.id}   xyz=({t[0]:+.3f}, {t[1]:+.3f}, {t[2]:+.3f}) m   "
+              f"ref #{pose.id} [{label}]   xyz=({t[0]:+.3f}, {t[1]:+.3f}, {t[2]:+.3f}) m   "
               f"reproj {pose.reproj_px:.2f}px",
-              (10, 28), (0, 255, 0), 0.55)
+              (10, 28), color, 0.55)
         _text(frame,
               f"normal=({normal[0]:+.2f}, {normal[1]:+.2f}, {normal[2]:+.2f})   "
               f"rpy=({roll:+.1f}, {pitch:+.1f}, {yaw:+.1f}) deg",
-              (10, 52), (0, 255, 0), 0.55)
+              (10, 52), color, 0.55)
         n = int(round(math.sqrt(len(grid.points)))) if grid is not None else 0
         _text(frame,
               f"grid {n}x{n}   spacing {grid.spacing_m * 1000:.0f} mm   "
@@ -643,15 +868,12 @@ def start_color_pipeline(width, height, fps):
     raise SystemExit(f"Could not start the camera. Is it plugged in? ({last})")
 
 
-def _select(poses, tag_id):
-    if not poses:
-        return None
-    if tag_id is None:
-        return poses[0]
-    for pose in poses:
-        if pose.id == tag_id:
-            return pose
-    return None
+def _no_pose_message(localizer):
+    if localizer.ref_id is None:
+        return "no tag36h11 tags in view"
+    if localizer.offset is None:
+        return f"ref #{localizer.ref_id} hidden; aux cannot stand in until both are seen together"
+    return f"ref #{localizer.ref_id} and aux #{localizer.aux_id} both hidden"
 
 
 def _clamp(value, lo, hi, what):
@@ -666,12 +888,18 @@ def main():
     p.add_argument("--width", type=int, default=COLOR_MODE[0])
     p.add_argument("--height", type=int, default=COLOR_MODE[1])
     p.add_argument("--fps", type=int, default=COLOR_MODE[2])
-    p.add_argument("--tag-size-mm", type=float, default=100.0,
-                   help="outer side of the black square, millimeters")
-    p.add_argument("--tag-id", type=int, default=None, help="only this tag id gets a grid; default is the largest")
-    p.add_argument("--spacing-mm", type=float, default=None, help="grid spacing in the tag plane (default: one tag width)")
-    p.add_argument("--radius-mm", type=float, default=None, help="acceptance-disk radius (default: 20%% of the tag)")
-    p.add_argument("--half", type=int, default=2, help="grid points on each side of the tag; 2 -> 5x5")
+    p.add_argument("--tag-size-mm", type=float, default=20.0,
+                   help="outer side of the black square, millimeters (both tags)")
+    p.add_argument("--ref-id", type=int, default=None,
+                   help="tag whose frame holds the grid (default: lower id of the first pair seen)")
+    p.add_argument("--aux-id", type=int, default=None, help="second tag, used to steady and back up the ref")
+    p.add_argument("--pair-file", default=PAIR_PATH, help="learned aux-in-ref offset, loaded at start")
+    p.add_argument("--relearn", action="store_true", help="ignore --pair-file and learn the offset again")
+    p.add_argument("--hold-s", type=float, default=1.0,
+                   help="keep the grid this long after both tags disappear")
+    p.add_argument("--spacing-mm", type=float, default=50.0, help="grid spacing in the tag plane")
+    p.add_argument("--radius-mm", type=float, default=10.0, help="acceptance-disk radius")
+    p.add_argument("--half", type=int, default=2, help="grid points on each side of the ref tag; 2 -> 5x5")
     p.add_argument("--standoff-mm", type=float, default=30.0,
                    help="pre-contact point this far out along the tag normal")
     p.add_argument("--calib", default=CALIB_PATH, help="camera->base calibration JSON")
@@ -685,10 +913,11 @@ def main():
         raise SystemExit("--tag-size-mm must be positive")
 
     tag_size_m = args.tag_size_mm / 1000.0
-    spacing0 = _clamp(args.tag_size_mm if args.spacing_mm is None else args.spacing_mm, 1, 300, "spacing")
-    radius_default = max(5.0, round(0.2 * args.tag_size_mm))
-    radius0 = _clamp(radius_default if args.radius_mm is None else args.radius_mm, 0, 100, "radius")
+    spacing0 = _clamp(args.spacing_mm, 1, 300, "spacing")
+    radius0 = _clamp(args.radius_mm, 0, 100, "radius")
     half0 = _clamp(args.half, 0, 8, "half")
+    if args.ref_id is not None and args.ref_id == args.aux_id:
+        raise SystemExit("--ref-id and --aux-id must differ")
 
     pipeline, profile = start_color_pipeline(args.width, args.height, args.fps)
     intr = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
@@ -702,6 +931,12 @@ def main():
           "Blue axis is the tag normal; every grid point uses the tag orientation.")
 
     detector = AprilTagDetector(tag_size_m)
+    localizer = TagPairLocalizer(tag_size_m, intr, args.ref_id, args.aux_id, args.hold_s,
+                                 pair_path=None if args.relearn else args.pair_file)
+    if args.relearn:
+        localizer.pair_path = args.pair_file
+    if localizer.offset is None:
+        print("Show both tags together for about a second to learn their offset.")
     standoff_m = args.standoff_mm / 1000.0
     calib = load_calibration(args.calib)
     if calib is None:
@@ -743,6 +978,10 @@ def main():
         doc = {
             "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "tag_id": last_pose.id,
+            "aux_tag_id": localizer.aux_id,
+            "aux_in_ref": None if localizer.offset is None else {
+                "x_m": localizer.offset[0], "y_m": localizer.offset[1],
+                "yaw_deg": math.degrees(localizer.offset[2])},
             "tag_size_m": tag_size_m,
             "spacing_m": spacing_m,
             "radius_m": radius_m,
@@ -791,7 +1030,8 @@ def main():
                 half = cv2.getTrackbarPos("grid half", WIN)
 
             poses = detector.detect(color, intr)
-            pose = _select(poses, args.tag_id)
+            loc = localizer.update(poses, now)
+            pose = loc.pose
             grid = None if pose is None else build_grid(pose, spacing_m, radius_m, half, intr, tag_size_m)
             if pose is not None:
                 last_pose = pose
@@ -814,12 +1054,12 @@ def main():
                 t_print = now
                 if pose is None:
                     seen = [p.id for p in poses] or "none"
-                    want = "" if args.tag_id is None else f" (waiting for #{args.tag_id})"
-                    print(f"no tag{want}  visible: {seen}")
+                    print(f"{_no_pose_message(localizer)}  visible: {seen}")
                 else:
                     normal = pose.R[:, 2]
                     roll, pitch, yaw = (math.degrees(a) for a in matrix_to_rpy(pose.R))
-                    print(f"#{pose.id}  xyz=({pose.tvec[0]:+.3f}, {pose.tvec[1]:+.3f}, {pose.tvec[2]:+.3f}) m  "
+                    print(f"ref #{pose.id} [{loc.source}]  "
+                          f"xyz=({pose.tvec[0]:+.3f}, {pose.tvec[1]:+.3f}, {pose.tvec[2]:+.3f}) m  "
                           f"normal=({normal[0]:+.2f}, {normal[1]:+.2f}, {normal[2]:+.2f})  "
                           f"rpy=({roll:+.1f}, {pitch:+.1f}, {yaw:+.1f}) deg  "
                           f"grid={2 * half + 1}x{2 * half + 1}  spacing={spacing_m * 1000:.0f} mm")
@@ -829,9 +1069,11 @@ def main():
             if grid is not None:
                 draw_grid(color, grid, waypoints)
             # Tag outline last, so the mesh does not hide which marker owns the grid.
-            draw_tags(color, poses, None if pose is None else pose.id)
+            estimated = pose if loc.source in ("aux", "held") else None
+            draw_tags(color, poses, localizer.ref_id, localizer.aux_id, estimated)
+            status = loc.source if pose is not None else _no_pose_message(localizer)
             draw_hud(color, pose, poses, grid, fps, args.tag_size_mm, current_rows(spacing_m),
-                     args.tag_id, calib is not None)
+                     status, calib is not None)
             cv2.imshow(WIN, color)
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
@@ -854,6 +1096,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        localizer.save()
         pipeline.stop()
         cv2.destroyAllWindows()
 
