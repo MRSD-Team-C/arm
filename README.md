@@ -286,7 +286,10 @@ points, in the window or the ground station, queues them as targets `#1`,
 The contact pose is solved first, then the pre-contact pose. The gripper
 axis goes as close to the inward normal as the 5-DOF arm allows. It is exact
 in line with the arm and about 10° off for a point 5 cm to the side at 30 cm.
-Targets more than `--max-angle-deg` off are skipped, with the reason printed.
+Targets out of reach, or more than `--max-angle-deg` off, are skipped at once,
+with the reason printed and shown on the video for a few seconds. Planning
+runs in a separate process (1–7 s on the Jetson), so the video keeps going
+while the arm holds and waits for the plan.
 
 The tag plane is the wall for `so101.wall_collision`, and the transit follows
 the board when it moves. During the approach and contact the line is frozen:

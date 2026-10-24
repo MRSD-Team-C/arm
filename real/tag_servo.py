@@ -20,9 +20,12 @@ then on to the next target; with the queue empty the arm holds there and goes
 home after --home-after-s. The contact pose is solved first, with the gripper
 axis as close to the inward normal as the 5-DOF arm allows (exactly
 perpendicular in line with the arm, about 10 deg off 5 cm to the side at
-30 cm); targets the arm can only reach more than --max-angle-deg off
-perpendicular are skipped. The pre-contact pose follows from the contact pose
-by backing out along the normal, so the last move in is a pure line.
+30 cm); targets out of the arm's reach, or that it can only reach more than
+--max-angle-deg off perpendicular, are skipped at once, the reason printed and
+shown on the video for a few seconds. The pre-contact pose follows from the
+contact pose by backing out along the normal, so the last move in is a pure
+line. Planning runs in a worker process: the arm holds while it plans, and the
+video keeps going.
 
 The target may move: the tag pose is filtered (--smoothing), and the wall and
 transit path follow it. During the final approach and dwell the line is
@@ -48,9 +51,11 @@ STOP clears it and goes home now; TELEOP and the RC trigger work the same.
 
 import argparse
 import math
+import multiprocessing
 import os
 import signal
 import time
+from concurrent.futures import Future, ProcessPoolExecutor
 from dataclasses import dataclass
 
 import cv2
@@ -60,7 +65,7 @@ from so101.apriltag_grid import (PAIR_PATH, AprilTagDetector, TagPairLocalizer,
                                  _no_pose_message, _text, build_grid, draw_grid, draw_tags,
                                  load_calibration, nearest_point, start_color_pipeline)
 from so101.camera_config import COLOR_MODE
-from so101.ik import Chain, ik_approach
+from so101.ik import Chain, ik, ik_approach
 from so101.wall_collision import (ArmCollisionModel, Wall, densify, plan_contact, plan_line,
                                   plan_to_joints)
 
@@ -208,6 +213,47 @@ class ServoParams:
     wall_update_m: float = 0.003
     wall_update_deg: float = 2.0
     max_plan_fails: int = 3
+    note_s: float = 5.0          # how long a skipped target's reason stays on screen
+
+
+def plan_target(model, q, point, params, q_home, q_prev_goal, seed):
+    """Plan a touch of `point`, or say why not: (plan, None) or (None, (why, final)).
+
+    Self-contained, so it can run in the planner process. A point the arm can't
+    reach, or can only aim at more than --max-angle-deg off perpendicular, is
+    final: retrying on the same board gives the same answer. A missing wall-safe
+    path may clear up as the arm or the board moves, so it is retried. The
+    position-only reach check comes first because it is quick (~0.2 s on the
+    Jetson), while a failing plan_contact tries every seed (~5 s)."""
+    chain, n, p = model.chain, model.wall.n, params
+    contact = point + p.contact_offset_m * n
+    _, ok, err = ik(chain, contact, q0=q, restarts=4)
+    if not ok:
+        return None, (f"out of reach ({err * 1000:.0f} mm short)", True)
+    plan = plan_contact(chain, model, q, point, n, p.standoff_m, p.contact_offset_m, q_home=q_home,
+                        q_prev_goal=q_prev_goal, max_angle_deg=p.max_angle_deg,
+                        rng=np.random.default_rng(seed))
+    if plan is not None:
+        return plan, None
+    _, ok, err, angle = ik_approach(chain, contact, -n, restarts=6)
+    if not ok:
+        return None, (f"out of reach ({err * 1000:.0f} mm short)", True)
+    if math.degrees(angle) > p.max_angle_deg:
+        return None, (f"best aim {math.degrees(angle):.0f} deg off perpendicular > --max-angle-deg", True)
+    return None, ("no wall-safe path", False)
+
+
+class InlinePlanner:
+    """Runs plans right away, in this process (the offline self-test). main() uses a
+    one-worker process pool instead, so the video keeps going while it plans."""
+
+    def submit(self, fn, *args):
+        future = Future()
+        future.set_result(fn(*args))
+        return future
+
+    def shutdown(self, **_):
+        pass
 
 
 class ContactSequencer:
@@ -216,14 +262,18 @@ class ContactSequencer:
     filtered tag frame (None while the tag is not seen); it returns the joint
     command to send, or None to hold the last one.
 
-    States: idle, transit, approach, dwell, retreat (after a contact), backout
-    (aborted approach, back along the line), home.
+    States: idle, planning (waiting on the planner, arm holding), transit,
+    approach, dwell, retreat (after a contact), backout (aborted approach, back
+    along the line), home.
     """
 
-    def __init__(self, chain, params, q_home=None, rng=None, log=print):
+    def __init__(self, chain, params, q_home=None, rng=None, log=print, planner=None):
         self.chain, self.p, self.q_home = chain, params, q_home
         self.rng = rng if rng is not None else np.random.default_rng(0)
         self.log = log
+        self.planner = planner if planner is not None else InlinePlanner()
+        self.pending = None      # (future, contact point, model) of the plan being made
+        self.note, self.t_note = None, 0.0  # last skipped target's reason, for the HUD
         self.state = "idle"
         self.path, self.i = None, 0
         self.target = None       # Target being worked on
@@ -274,30 +324,46 @@ class ContactSequencer:
     def _done(self):
         return self.path is not None and self.i >= len(self.path)
 
-    def _plan_target(self, q, frame, target):
+    def _request_plan(self, q, frame, target, queue):
+        """Hand the target to the planner and hold the arm until the plan is in."""
         point = frame.point(target.i, target.j, self.p.spacing_m)
-        plan = plan_contact(self.chain, self.model, q, point, self.model.wall.n,
-                            self.p.standoff_m, self.p.contact_offset_m, q_home=self.q_home,
-                            q_prev_goal=self.q_goal, max_angle_deg=self.p.max_angle_deg,
-                            rng=self.rng)
+        future = self.planner.submit(plan_target, self.model, q, point, self.p, self.q_home,
+                                     self.q_goal, int(self.rng.integers(2 ** 32)))
+        self.state, self.path, self.target = "planning", None, target
+        self.pending = (future, point, self.model)
+        return self._poll_plan(q, queue)  # the inline planner is done already
+
+    def _poll_plan(self, q, queue):
+        future, point, model = self.pending
+        if not future.done():
+            return None
+        self.pending, target = None, self.target
+        self.state, self.target = "idle", None
+        try:
+            plan, failure = future.result()
+        except Exception as e:  # the planner process died: treat it like a failed plan
+            plan, failure = None, (f"planner error: {e!r}", False)
+        if plan is not None and self.model is not model and not self.model.check_path(
+                [q] + list(plan["transit"]["waypoints"])):
+            plan, failure = None, ("the wall moved while planning", False)
         if plan is None:
+            why, final = failure
             target.fails += 1
-            _, ok, err, angle = ik_approach(self.chain, point + self.p.contact_offset_m * self.model.wall.n,
-                                            -self.model.wall.n, restarts=6)
-            why = (f"out of reach ({err * 1000:.0f} mm short)" if not ok else
-                   f"best aim {math.degrees(angle):.0f} deg off perpendicular > --max-angle-deg"
-                   if math.degrees(angle) > self.p.max_angle_deg else "no wall-safe path")
             self.log(f"target #{target.n} ({target.i:+d},{target.j:+d}): {why}")
-            return False
+            if final or target.fails >= self.p.max_plan_fails:
+                self.log(f"target #{target.n}: skipped")
+                self.note, self.t_note = f"#{target.n} skipped: {why}", time.time()
+                queue.remove(target)
+            return None
         target.fails = 0
-        self.target, self.point, self.normal = target, point, self.model.wall.n.copy()
+        self.target, self.point, self.normal = target, point, model.wall.n.copy()
         self.angle_deg, self.q_goal = plan["angle_deg"], plan["q_pre"]
         self._start("transit", plan["transit"]["waypoints"], self.p.step_rad)
         self.at_home = False
         self.log(f"target #{target.n} ({target.i:+d},{target.j:+d}): {plan['transit']['kind']} "
                  f"transit, contact {plan['angle_deg']:.1f} deg off perpendicular, "
                  f"standoff {plan['standoff_m'] * 100:.1f} cm")
-        return True
+        return self._advance(q)
 
     def _plan_home(self, q):
         if self.q_home is None:
@@ -321,7 +387,7 @@ class ContactSequencer:
 
     def cancel(self):
         """Drop any motion (e.g. teleop takes over); the arm holds."""
-        self.state, self.path, self.target = "idle", None, None
+        self.state, self.path, self.target, self.pending = "idle", None, None, None
         self.go_home = False
         self.at_home = False
         self.last_active = time.time()
@@ -331,10 +397,14 @@ class ContactSequencer:
 
     def describe(self):
         if self.state == "idle":
-            return "home" if self.at_home else "hold"
-        if self.target is not None and self.state != "home":
-            return f"{self.state} #{self.target.n}"
-        return self.state
+            text = "home" if self.at_home else "hold"
+        elif self.target is not None and self.state != "home":
+            text = f"{self.state} #{self.target.n}"
+        else:
+            text = self.state
+        if self.note is not None and time.time() - self.t_note < self.p.note_s:
+            text += f"  ({self.note})"
+        return text
 
     def tick(self, now, q, frame, queue):
         q = np.asarray(q, dtype=float)
@@ -358,6 +428,15 @@ class ContactSequencer:
                     self._back_out()
                 st = self.state
 
+        if st == "planning":
+            if self.go_home or front is not self.target or self.model is None:
+                # Released, reordered or the tag turned away: the plan is no longer
+                # wanted (the worker finishes it and the result is dropped).
+                self.state, self.target, self.pending = "idle", None, None
+                st = "idle"
+            else:
+                return self._poll_plan(q, queue)
+
         if st == "idle":
             if self.go_home:
                 self.go_home = False
@@ -365,11 +444,7 @@ class ContactSequencer:
                     return self._advance(q)
                 return None
             if front is not None and frame is not None and self.model is not None:
-                if self._plan_target(q, frame, front):
-                    return self._advance(q)
-                if front.fails >= self.p.max_plan_fails:
-                    self.log(f"target #{front.n}: skipped")
-                    queue.remove(front)
+                return self._request_plan(q, frame, front, queue)
             if not self.at_home and now - self.last_active > self.p.home_after_s:
                 self.last_active = now  # retry after another home_after_s if this fails
                 if self._plan_home(q):
@@ -398,11 +473,7 @@ class ContactSequencer:
             if unsafe or np.linalg.norm(point - self.point) > self.p.replan_m:
                 self.log(f"target #{self.target.n}: "
                          + ("wall moved into the path" if unsafe else "target moved") + " -- replanning")
-                target = self.target
-                self.state, self.path, self.target = "idle", None, None
-                if self._plan_target(q, frame, target):
-                    return self._advance(q)
-                return None
+                return self._request_plan(q, frame, self.target, queue)
             cmd = self._advance(q)
             if self._done:
                 # Fresh line onto the latest contact point, tool axis along the normal,
@@ -589,7 +660,13 @@ def main():
                          step_rad=math.radians(args.max_step_deg),
                          line_step_rad=math.radians(args.approach_step_deg),
                          max_lag_rad=math.radians(args.max_lag_deg))
-    seq = ContactSequencer(chain, params, q_home)
+    # Contact planning takes 1-7 s on the Jetson; in a worker process it no longer
+    # freezes the video, and it gets a core of its own instead of sharing the GIL.
+    # Spawned (not forked: the camera and link threads are running) and started
+    # now, so the first click doesn't also wait for the worker to import.
+    planner = ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn"))
+    planner.submit(math.sqrt, 0.0).result()
+    seq = ContactSequencer(chain, params, q_home, planner=planner)
     queue = TargetQueue()
 
     obs = robot.get_observation()
@@ -802,6 +879,7 @@ def main():
             time.sleep(1.0 / COLOR_MODE[2])
         move_to_home(robot, home=home, step_deg=args.max_step_deg)
     finally:
+        planner.shutdown(wait=False, cancel_futures=True)
         localizer.save()
         pipeline.stop()
         if args.display == "window":
