@@ -20,6 +20,8 @@ Commands (Command.op):
   reset_wall   drop the wall estimate (like `w` in the video window)
   mode         "teleop": the arm follows the leader arm (real.teleop); "auto":
                back to target following (only while started)
+  grid         real.tag_servo's target grid: spacing_mm, radius_mm and/or half
+               (grid points each side of the tag), like its window's trackbars
 
 Leader frames (op "leader") are the exception: the SO-101 leader arm's joint
 angles (deg; gripper 0-100), streamed by the ground station at ~30 Hz. They
@@ -65,8 +67,11 @@ import time
 from collections import OrderedDict
 from dataclasses import asdict, dataclass
 
-OPS = ("heartbeat", "start", "stop", "select_at", "select_id", "release", "home", "reset_wall", "mode")
+OPS = ("heartbeat", "start", "stop", "select_at", "select_id", "release", "home", "reset_wall", "mode",
+       "grid")
 MODES = ("auto", "teleop")
+# grid fields: (name, type, min, max) -- the ranges of real.tag_servo's trackbars
+GRID_FIELDS = (("spacing_mm", float, 1.0, 300.0), ("radius_mm", float, 0.0, 100.0), ("half", int, 0, 8))
 LEADER_JOINTS = 6  # shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll, gripper
 MAX_DATAGRAM = 8192
 
@@ -80,6 +85,9 @@ class Command:
     v: float | None = None     # select_at: normalized row, 0 (top) - 1 (bottom)
     id: int | None = None      # select_id
     mode: str | None = None    # mode: "auto" | "teleop"
+    spacing_mm: float | None = None  # grid: lattice spacing
+    radius_mm: float | None = None   # grid: acceptance-disk radius
+    half: int | None = None          # grid: points each side of the tag (2 -> 5x5)
 
     def to_json(self):
         return json.dumps({k: val for k, val in asdict(self).items() if val is not None})
@@ -123,6 +131,15 @@ def parse_message(data):
             cmd.mode = d["mode"]
             if cmd.mode not in MODES:
                 raise ValueError(f"unknown mode {cmd.mode!r}")
+        elif cmd.op == "grid":
+            for name, kind, lo, hi in GRID_FIELDS:
+                if d.get(name) is not None:
+                    val = kind(d[name])
+                    if not lo <= val <= hi:  # also catches NaN
+                        raise ValueError(f"grid {name} {val} outside {lo}-{hi}")
+                    setattr(cmd, name, val)
+            if cmd.spacing_mm is None and cmd.radius_mm is None and cmd.half is None:
+                raise ValueError("grid needs spacing_mm, radius_mm or half")
     except (KeyError, TypeError, AttributeError, json.JSONDecodeError) as e:
         raise ValueError(f"bad message {data!r}: {e}") from e
     return cmd
@@ -368,6 +385,18 @@ def _self_test():
     settle()
     assert server.poll() == [] and server.leader().n == 2
     server.ack(seq4, "ok")
+    # grid settings: any subset of the fields, each within its range
+    client2.send("grid", spacing_mm=40.0)
+    client2.send("grid", radius_mm=8.0, half=3)
+    raw = _udp_socket()
+    for bad in (b'{"op": "grid", "seq": 97, "sid": %d}' % client2.sid,                    # no field
+                b'{"op": "grid", "seq": 98, "sid": %d, "half": 20}' % client2.sid,        # too big
+                b'{"op": "grid", "seq": 99, "sid": %d, "spacing_mm": NaN}' % client2.sid):
+        raw.sendto(bad, ("127.0.0.1", server.port))
+    raw.close()
+    settle()
+    assert [(c.op, c.spacing_mm, c.radius_mm, c.half) for c in server.poll()] == [
+        ("grid", 40.0, None, None), ("grid", None, 8.0, 3)]
     # a restarted ground station drops the old session's leader frame
     client3 = UdpGroundClient("127.0.0.1", server.port)
     client3.tick()

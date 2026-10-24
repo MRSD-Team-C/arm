@@ -297,8 +297,9 @@ if the board moves more than `--abort-m`, the arm backs out and tries again.
 On the ground station the `#` buttons are the queued targets (`#n` moves it to
 the front). **RELEASE** clears the queue, **STOP** clears it and goes home,
 and **TELEOP** and the RC trigger work as above. In the window, `u` removes
-the last target and `c` clears all. The spacing trackbar is locked while
-targets are queued.
+the last target and `c` clears all. The ground station's sliders set the
+spacing, radius and grid size like the window's trackbars. Spacing is locked
+while targets are queued.
 
 **Troubleshooting (`tools/`)**
 

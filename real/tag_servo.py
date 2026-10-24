@@ -43,6 +43,8 @@ real.ground_station. A click there queues the grid point under it; the #
 buttons are the queued targets (#n moves target n to the front); RELEASE
 clears the queue (the arm backs out, then goes home after --home-after-s);
 STOP clears it and goes home now; TELEOP and the RC trigger work the same.
+The ground station's sliders set the spacing, radius and grid size like the
+trackbars (spacing locked while targets are queued).
 
     conda activate lerobot
     python -m real.tag_servo                  # local window
@@ -774,6 +776,24 @@ def main():
                     stop_arm("remote: STOP")
                 elif cmd.op == "reset_wall":
                     pose_filter.reset()
+                elif cmd.op == "grid":
+                    if (cmd.spacing_mm is not None and max(round(cmd.spacing_mm), 1) != spacing_mm
+                            and queue.items):
+                        results[cmd.seq] = "spacing locked (clear the targets first)"
+                    else:
+                        if cmd.spacing_mm is not None:
+                            spacing_mm = max(round(cmd.spacing_mm), 1)
+                            params.spacing_m = spacing_mm / 1000.0
+                        if cmd.radius_mm is not None:
+                            radius_m = round(cmd.radius_mm) / 1000.0
+                        if cmd.half is not None:
+                            half = cmd.half
+                        if args.display == "window":  # else the trackbars set them back next frame
+                            cv2.setTrackbarPos("spacing mm", WIN, spacing_mm)
+                            cv2.setTrackbarPos("radius mm", WIN, round(radius_m * 1000))
+                            cv2.setTrackbarPos("grid half", WIN, half)
+                        print(f"remote: grid {2 * half + 1}x{2 * half + 1}, spacing {spacing_mm} mm, "
+                              f"radius {radius_m * 1000:.0f} mm")
                 elif (cmd.op in ("select_at", "select_id") or cmd.mode == "teleop") and not (started and rc_ok):
                     results[cmd.seq] = "not started" if rc_ok else "rc stop"
                 elif cmd.op in ("select_at", "select_id") and mode == "teleop":
@@ -848,7 +868,9 @@ def main():
                     plan=seq.describe(), wall=seq.model is not None,
                     started=started, rc="off" if trigger is None else "ok" if rc_ok else "stop",
                     mode=mode, teleop=teleop.state if mode == "teleop" else None,
-                    teleop_err=round(teleop.err) if mode == "teleop" else None))
+                    teleop_err=round(teleop.err) if mode == "teleop" else None,
+                    grid=dict(spacing_mm=spacing_mm, radius_mm=round(radius_m * 1000), half=half,
+                              locked=bool(queue.items))))
             if streamer is not None:
                 streamer.publish(color)
             if raw_out is not None:
