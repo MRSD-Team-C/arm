@@ -563,7 +563,7 @@ def main():
 
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     g = p.add_argument_group("target")
-    g.add_argument("--tag-size-mm", type=float, default=20.0, help="outer side of the black square (both tags)")
+    g.add_argument("--tag-size-mm", type=float, default=14.0, help="outer side of the black square (both tags)")
     g.add_argument("--ref-id", type=int, default=None, help="tag whose frame holds the grid")
     g.add_argument("--aux-id", type=int, default=None, help="second tag on the same board")
     g.add_argument("--pair-file", default=PAIR_PATH, help="learned aux-in-ref offset")

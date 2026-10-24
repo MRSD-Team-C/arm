@@ -259,8 +259,11 @@ link's command latency and loss on its own.
 
 **AprilTag grid contact (`real.tag_servo`)**
 
-Instead of red circles, the target is a flat board with two 2 cm tag36h11
-tags and a grid of contact points around the reference tag. The tags give
+Instead of red circles, the target is a flat board with two 14 mm tag36h11
+tags and a grid of contact points around the reference tag. The size is the
+outer edge of the black square, without the white margin
+(`--tag-size-mm`). Every distance to the board scales with it, so measure it:
+a wrong size puts the targets short of the board or past it. The tags give
 the board's full 6D pose, so each point is touched **perpendicular** to the
 surface. The second tag keeps the grid alive when the arm hides one tag.
 

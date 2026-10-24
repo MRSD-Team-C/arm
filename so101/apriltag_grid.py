@@ -240,7 +240,7 @@ class AprilTagDetector:
         params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_APRILTAG
         # Find quads on a half-size image: at full 1280x720 the AprilTag quad search
         # takes ~70 ms per frame on a laptop and more on the Jetson, capping tag_servo
-        # at 5-10 fps; decimated it is ~17 ms. A 2 cm tag at 30 cm is still ~30 px
+        # at 5-10 fps; decimated it is ~17 ms. A 14 mm tag at 30 cm is still ~22 px
         # across after decimation.
         params.aprilTagQuadDecimate = 2.0
         self._detector = cv2.aruco.ArucoDetector(dictionary, params)
@@ -881,7 +881,7 @@ def main():
     p.add_argument("--width", type=int, default=COLOR_MODE[0])
     p.add_argument("--height", type=int, default=COLOR_MODE[1])
     p.add_argument("--fps", type=int, default=COLOR_MODE[2])
-    p.add_argument("--tag-size-mm", type=float, default=20.0,
+    p.add_argument("--tag-size-mm", type=float, default=14.0,
                    help="outer side of the black square, millimeters (both tags)")
     p.add_argument("--ref-id", type=int, default=None,
                    help="tag whose frame holds the grid (default: lower id of the first pair seen)")
