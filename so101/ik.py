@@ -221,6 +221,126 @@ def ik(
     return best
 
 
+def ik_approach(
+    chain,
+    target_position,
+    approach,
+    q0=None,
+    axis=(0.0, 0.0, 1.0),
+    damping=0.05,
+    max_iters=150,
+    tol=1e-4,
+    step_limit=0.2,
+    restarts=8,
+    seed=0,
+    pose_seed=True,
+):
+    """IK for a tip position plus an approach direction: a 6D contact pose
+    without the roll about the approach axis, which does not matter for contact.
+
+    The position is the primary task and is met whenever it is reachable; tool
+    `axis` (tip frame; +Z points out between the jaws) is turned toward
+    `approach` (base frame) with the joint freedom left over, in the null space
+    of the position task. The 5-DOF arm can only aim the gripper within its
+    vertical plane through the target, so the axis gets as close as it allows.
+
+    q0 is tried first, then (pose_seed) a least-squares pose-IK solution; further
+    attempts (up to `restarts` total) use random seeds within the joint limits.
+    Among converged attempts the smallest angle wins. For small steps along a
+    path, pass q0 with restarts=1 and pose_seed=False to stay on the same branch.
+
+    Returns (q, converged, position_error_m, angle_rad): converged means the
+    position is within tol; angle_rad is what is left between axis and approach.
+    """
+    a = np.asarray(approach, dtype=float)
+    a = a / np.linalg.norm(a)
+    axis = np.asarray(axis, dtype=float)
+    target = np.asarray(target_position, dtype=float)
+    rng = np.random.default_rng(seed)
+    starts = [np.array(q0, dtype=float)] if q0 is not None else []
+    # Least-squares pose IK lands in the right basin for the aim far more
+    # often than random seeds do.
+    if pose_seed or not starts:
+        starts.append(ik(chain, target, _frame_with_axis(axis, a), mode="pose",
+                         max_iters=100, restarts=2, seed=seed)[0])
+    while len(starts) < max(1, restarts):
+        starts.append(rng.uniform(chain.lower, chain.upper))
+
+    best = None
+    for start in starts:
+        res = _ik_approach_single(chain, target, a, axis, start, damping, max_iters, tol, step_limit)
+        if best is None or (not res[1], res[3]) < (not best[1], best[3]):
+            best = res
+        if best[1] and best[3] < np.radians(0.5):
+            break
+    return best
+
+
+def _frame_with_axis(axis, a):
+    """A rotation taking tip-frame `axis` onto base-frame direction `a`."""
+    c = np.cross(axis, a)
+    s = np.linalg.norm(c)
+    angle = np.arctan2(s, float(axis @ a))
+    if s < 1e-9:
+        if angle < 1.0:
+            return np.eye(3)
+        perp = np.cross(axis, [1.0, 0.0, 0.0])
+        if np.linalg.norm(perp) < 1e-6:
+            perp = np.cross(axis, [0.0, 1.0, 0.0])
+        return axis_angle_to_matrix(perp / np.linalg.norm(perp), np.pi)
+    return axis_angle_to_matrix(c / s, angle)
+
+
+def _ik_approach_single(chain, target, a, axis, q0, damping, max_iters, tol, step_limit,
+                        rot_gain=0.5, max_rot_step=0.3):
+    q = np.clip(np.array(q0, dtype=float), chain.lower, chain.upper)
+    eye = np.eye(chain.dof)
+    lam2 = damping ** 2
+    for _ in range(max_iters):
+        T = chain.fk(q)
+        e_pos = target - T[:3, 3]
+        z = T[:3, :3] @ axis
+        c = np.cross(z, a)
+        s = np.linalg.norm(c)
+        angle = np.arctan2(s, float(z @ a))
+        # Rotation vector that turns z onto a (also valid past 90 degrees).
+        e_rot = c / s * min(angle, max_rot_step) * rot_gain if s > 1e-9 else np.zeros(3)
+
+        J_full = chain.jacobian(q)
+        free = np.ones(chain.dof, dtype=bool)
+        for _ in range(chain.dof):
+            # Joints on a limit that the step pushes further are locked out, so
+            # the rest of the arm takes up their share instead of stalling.
+            J = J_full * free
+            J1, J2 = J[:3], J[3:]
+            dq1 = J1.T @ np.linalg.solve(J1 @ J1.T + lam2 * np.eye(3), e_pos)
+            norm = np.linalg.norm(dq1)
+            if norm > step_limit:
+                dq1 *= step_limit / norm
+            # Exact null space of the position task, so aiming never moves the tip.
+            N = (eye - np.linalg.pinv(J1, rcond=1e-4) @ J1) * free
+            J2N = J2 @ N
+            dq2 = N @ (J2N.T @ np.linalg.solve(J2N @ J2N.T + lam2 * np.eye(3), e_rot - J2 @ dq1))
+            dq = dq1 + dq2
+            blocked = free & (((q <= chain.lower + 1e-9) & (dq < 0)) | ((q >= chain.upper - 1e-9) & (dq > 0)))
+            if not blocked.any():
+                break
+            free &= ~blocked
+
+        q_next = np.clip(q + dq, chain.lower, chain.upper)
+        if np.linalg.norm(e_pos) < tol and np.max(np.abs(q_next - q)) < 1e-5:
+            break
+        q = q_next
+
+    # Joint limits can bend the projected steps off the position task: polish it.
+    q, _, _ = _ik_single(chain, target, None, q, "position", damping, 100, tol, 0.0, step_limit)
+    T = chain.fk(q)
+    err = float(np.linalg.norm(target - T[:3, 3]))
+    z = T[:3, :3] @ axis
+    angle = float(np.arctan2(np.linalg.norm(np.cross(z, a)), float(z @ a)))
+    return q, err < tol, err, angle
+
+
 def _ik_single(
     chain, target_position, target_rotation, q0, mode,
     damping, max_iters, tol, orientation_weight, step_limit,
@@ -274,7 +394,17 @@ def _self_test(chain):
         if not ok:
             failures += 1
     print("self-test: %d/%d converged, worst error %.2e m" % (trials - failures, trials, worst))
-    return failures == 0
+
+    # Position plus approach axis, from poses the arm can actually take.
+    approach_failures, worst_angle = 0, 0.0
+    for _ in range(20):
+        T = chain.fk(rng.uniform(chain.lower * 0.8, chain.upper * 0.8))
+        q, ok, err, angle = ik_approach(chain, T[:3, 3], T[:3, 2], q0=np.zeros(chain.dof), restarts=6)
+        worst_angle = max(worst_angle, np.degrees(angle))
+        if not ok or angle > np.radians(5.0):
+            approach_failures += 1
+    print("approach self-test: %d/20 ok, worst axis error %.1f deg" % (20 - approach_failures, worst_angle))
+    return failures == 0 and approach_failures == 0
 
 
 def main(argv):

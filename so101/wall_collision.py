@@ -30,7 +30,7 @@ import sys
 
 import numpy as np
 
-from so101.ik import Chain, ik
+from so101.ik import Chain, ik, ik_approach
 
 DEFAULT_CLEARANCE = 0.03    # m, arm body <-> wall (covers link thickness + calibration error)
 DEFAULT_TIP_ZONE = 0.05     # m along the chain from the tip: gripper end, only needs tip_clearance
@@ -269,15 +269,30 @@ def path_length(waypoints):
                      for a, b in zip(waypoints[:-1], waypoints[1:])))
 
 
-def _goal_solutions(chain, target, seeds, n_random, rng):
-    """Distinct converged IK solutions for target, trying the given seeds first."""
+def _goal_solutions(chain, target, seeds, n_random, rng, approach=None):
+    """Distinct converged IK solutions for target, trying the given seeds first.
+
+    Returns [(q, angle_rad)]: with an approach direction the tool axis is also
+    turned toward it (ik_approach) and angle is what is left; otherwise 0.
+    """
     sols = []
     starts = list(seeds) + [rng.uniform(chain.lower, chain.upper) for _ in range(n_random)]
     for s in starts:
-        q, ok, err = ik(chain, target, q0=s, restarts=1)
-        if ok and all(np.max(np.abs(q - p)) > np.radians(5) for p in sols):
-            sols.append(q)
+        if approach is None:
+            q, ok, _ = ik(chain, target, q0=s, restarts=1)
+            angle = 0.0
+        else:
+            q, ok, _, angle = ik_approach(chain, target, approach, q0=s, restarts=1)
+        if ok and all(np.max(np.abs(q - p)) > np.radians(5) for p, _ in sols):
+            sols.append((q, angle))
     return sols
+
+
+def tool_angle(chain, q, approach):
+    """Angle (rad) between the tool approach axis (tip +Z) at q and `approach`."""
+    z = chain.fk(q)[:3, 2]
+    a = np.asarray(approach, dtype=float)
+    return float(np.arccos(np.clip(z @ a / np.linalg.norm(a), -1.0, 1.0)))
 
 
 def _detour_paths(chain, model, q_start, q_back, q_goal, goal_pos, q_home, retreat):
@@ -312,7 +327,8 @@ def _retreat_pose(chain, model, q_start, retreat):
 
 
 def plan_to_target(chain, model, q_start, target, q_home=None, q_prev_goal=None,
-                   retreat=DEFAULT_RETREAT, n_random=6, rng=None):
+                   retreat=DEFAULT_RETREAT, n_random=6, rng=None, approach=None,
+                   max_angle_deg=None, angle_slack_deg=2.0):
     """Plan a wall-safe joint path that puts the tip at target.
 
     Tries IK solutions seeded from the current pose, the previous goal and home
@@ -321,8 +337,13 @@ def plan_to_target(chain, model, q_start, target, q_home=None, q_prev_goal=None,
     For each set of goal solutions, direct paths are checked before the
     (more expensive to build) detours.
 
+    With `approach` (base-frame unit vector, e.g. into a surface) the goal also
+    aims the tool axis along it: only goals within angle_slack_deg of the best
+    aim found (and within max_angle_deg, if given) are used, so a shorter path
+    never costs perpendicularity.
+
     Returns dict(waypoints=[q, ...] (sparse corners, execute with densify),
-    kind=str, q_goal=q) or None if no safe path was found.
+    kind=str, q_goal=q, angle_deg=float) or None if no safe path was found.
     """
     rng = rng if rng is not None else np.random.default_rng()
     target = np.asarray(target, dtype=float)
@@ -331,23 +352,128 @@ def plan_to_target(chain, model, q_start, target, q_home=None, q_prev_goal=None,
     q_back = False  # not computed yet
 
     for use_random in (False, True):
-        goals = _goal_solutions(chain, target, [] if use_random else seeds,
-                                n_random if use_random else 0, rng)
-        goals = [g for g in goals if model.violation(g) <= 0]
-        if not goals:
+        sols = _goal_solutions(chain, target, [] if use_random else seeds,
+                               n_random if use_random else 0, rng, approach)
+        sols = [(g, a) for g, a in sols if model.violation(g) <= 0]
+        if approach is not None and sols:
+            limit = min(a for _, a in sols) + np.radians(angle_slack_deg)
+            if max_angle_deg is not None:
+                limit = min(limit, np.radians(max_angle_deg))
+            sols = [(g, a) for g, a in sols if a <= limit]
+        if not sols:
             continue
+        angle_of = {id(g): a for g, a in sols}
+        goals = [g for g, _ in sols]
         plan = _first_safe(model, [("direct", [q_start, g], g) for g in goals])
+        if plan is None:
+            if q_back is False:
+                q_back = _retreat_pose(chain, model, q_start, retreat)
+            detours = [(kind, wps, g) for g in goals
+                       for kind, wps in _detour_paths(chain, model, q_start, q_back, g, target,
+                                                      q_home, retreat)]
+            plan = _first_safe(model, detours)
         if plan:
-            return plan
-        if q_back is False:
-            q_back = _retreat_pose(chain, model, q_start, retreat)
-        detours = [(kind, wps, g) for g in goals
-                   for kind, wps in _detour_paths(chain, model, q_start, q_back, g, target,
-                                                  q_home, retreat)]
-        plan = _first_safe(model, detours)
-        if plan:
+            plan["angle_deg"] = float(np.degrees(angle_of[id(plan["q_goal"])]))
             return plan
     return None
+
+
+def plan_contact(chain, model, q_start, point, normal, standoff=0.05, offset=0.005,
+                 q_home=None, q_prev_goal=None, max_angle_deg=None, angle_slack_deg=2.0,
+                 min_standoff=0.02, n_random=6, rng=None):
+    """Plan a perpendicular touch of `point` on a surface with outward `normal`
+    (base frame, pointing from the surface toward the robot).
+
+    The contact pose (tip at point + offset * normal, tool axis along -normal as
+    well as the arm allows) is solved first, since that is where the aim
+    matters; the pre-contact pose follows from it by a straight line back out to
+    `standoff` (shorter, down to min_standoff, where joint limits stop it), so
+    the final approach is a pure move along the normal. Then the transit to the
+    pre-contact pose is planned around the wall.
+
+    Returns dict(transit, approach, retreat: plans as from plan_to_joints /
+    plan_line; q_pre, q_contact, angle_deg at contact, standoff_m) or None.
+    """
+    rng = rng if rng is not None else np.random.default_rng()
+    n = np.asarray(normal, dtype=float)
+    n = n / np.linalg.norm(n)
+    point = np.asarray(point, dtype=float)
+    q_start = np.asarray(q_start, dtype=float)
+    seeds = [q_start] + [s for s in (q_prev_goal, q_home) if s is not None]
+    for use_random in (False, True):
+        sols = _goal_solutions(chain, point + offset * n, [] if use_random else seeds,
+                               n_random if use_random else 0, rng, -n)
+        sols = [(g, a) for g, a in sols if model.violation(g) <= 0]
+        if not sols:
+            continue
+        limit = min(a for _, a in sols) + np.radians(angle_slack_deg)
+        if max_angle_deg is not None:
+            limit = min(limit, np.radians(max_angle_deg))
+        for q_c, a in sorted((s for s in sols if s[1] <= limit), key=lambda s: s[1]):
+            out = plan_line(chain, model, q_c, point + standoff * n, -n,
+                            min_length=max(0.0, min_standoff - offset))
+            if out is None:
+                continue
+            q_pre = out["q_goal"]
+            transit = plan_to_joints(chain, model, q_start, q_pre)
+            if transit is None:
+                continue
+            approach = dict(out, waypoints=out["waypoints"][::-1], q_goal=q_c)
+            return dict(transit=transit, approach=approach, retreat=out, q_pre=q_pre,
+                        q_contact=q_c, angle_deg=float(np.degrees(a)),
+                        standoff_m=offset + out["length_m"])
+    return None
+
+
+def plan_line(chain, model, q_start, p_end, approach=None, step_m=0.005,
+              max_jump_deg=10.0, min_length=None):
+    """Straight Cartesian tip move from the current tip position to p_end (e.g.
+    from a contact point back out along the surface normal), holding the tool
+    axis on `approach` as well as the arm allows.
+
+    IK is solved every step_m (halved, down to step_m / 16, where the joints move
+    fast), each seeded from the previous solution so the arm stays on one
+    branch. A step that misses its point by more than 1 mm (joint limits) or
+    still needs more than max_jump_deg on a joint (branch flip) ends the line:
+    it is refused unless min_length is given and at least that much was covered,
+    in which case the shorter line is returned. Refused too if the path is not
+    wall-safe under `model`.
+
+    Returns dict(waypoints, kind="line", q_goal, angle_deg = worst along the
+    line, length_m) or None.
+    """
+    q = np.asarray(q_start, dtype=float)
+    p0 = chain.fk(q)[:3, 3]
+    p_end = np.asarray(p_end, dtype=float)
+    total = float(np.linalg.norm(p_end - p0))
+    wps, worst = [q], 0.0 if approach is None else tool_angle(chain, q, approach)
+    s, ds = 0.0, min(step_m, total)
+    while s < total - 1e-9:
+        s_next = min(total, s + ds)
+        p = p0 + (p_end - p0) * (s_next / total)
+        if approach is None:
+            q_next, _, err = ik(chain, p, q0=q, restarts=1)
+            angle = 0.0
+        else:
+            # Few iterations: the aim may drift a little per step but cannot
+            # swing the wrist around between two neighbouring points.
+            q_next, _, err, angle = ik_approach(chain, p, approach, q0=q, restarts=1,
+                                                pose_seed=False, max_iters=20)
+        jump = np.max(np.abs(q_next - q))
+        if err <= 1e-3 and jump > np.radians(max_jump_deg) and ds > step_m / 16:
+            ds /= 2
+            continue
+        if err > 1e-3 or jump > np.radians(max_jump_deg):
+            if min_length is None or s < min_length:
+                return None
+            break
+        worst = max(worst, angle)
+        wps.append(q_next)
+        q, s, ds = q_next, s_next, min(step_m, ds * 2)
+    if model is not None and not model.check_path(wps):
+        return None
+    return dict(waypoints=wps, kind="line", q_goal=wps[-1], angle_deg=float(np.degrees(worst)),
+                length_m=s)
 
 
 def plan_to_joints(chain, model, q_start, q_goal, retreat=DEFAULT_RETREAT):
@@ -455,5 +581,53 @@ def _tracker_self_test():
     return worst < 0.004 and v > 0 and ok
 
 
+def _contact_self_test():
+    """Perpendicular contact on a grid of wall points: transit to a pre-contact pose
+    up to 5 cm out along the normal, a straight line in to 5 mm from the wall,
+    back out. Two wall distances, the closer one cramped for the low points."""
+    import time
+
+    chain = Chain()
+    q_home = np.radians([3.7, 4.0, 94.5, -91.3, -90.8])
+    standoff, offset = 0.05, 0.005
+    rng = np.random.default_rng(0)
+    ok = total = 0
+    times = []
+    for x_wall in (0.28, 0.32):
+        wall = Wall(normal=[-1.0, 0.0, 0.0], point=[x_wall, 0.0, 0.0])
+        model = ArmCollisionModel(chain, wall, tip_clearance=offset / 2)
+        approach = -wall.n
+        q = q_home.copy()
+        print(f"  wall at x={x_wall:.2f} m:")
+        for y in (-0.05, 0.0, 0.05):
+            for z in (0.06, 0.12, 0.18):
+                total += 1
+                point = np.array([x_wall, y, z])
+                t0 = time.time()
+                plan = plan_contact(chain, model, q, point, wall.n, standoff, offset,
+                                    q_home=q_home, max_angle_deg=20.0, rng=rng)
+                times.append(time.time() - t0)
+                if plan is None:
+                    print(f"    y={y:+.2f} z={z:.2f}: no plan")
+                    continue
+                path = (plan["transit"]["waypoints"] + plan["approach"]["waypoints"][1:]
+                        + plan["retreat"]["waypoints"][1:])
+                safe = all(model.violation(p) <= 1e-4 for p in densify(path))
+                safe &= bool(np.allclose(path[0], q) and np.allclose(
+                    plan["approach"]["waypoints"][0], plan["transit"]["waypoints"][-1]))
+                err = np.linalg.norm(chain.fk(plan["q_contact"])[:3, 3] - (point + offset * wall.n))
+                ang = np.degrees(tool_angle(chain, plan["q_contact"], approach))
+                floor = np.degrees(np.arctan2(abs(y), x_wall))
+                good = safe and err < 0.002 and ang <= floor + 5.0
+                ok += good
+                print(f"    y={y:+.2f} z={z:.2f}: {'ok ' if good else 'BAD'} safe={safe} "
+                      f"contact err {err * 1000:.1f} mm, axis {ang:4.1f} deg "
+                      f"(5-DOF floor {floor:4.1f}), standoff {plan['standoff_m'] * 100:.1f} cm")
+                q = plan["q_pre"]
+    print(f"contact self-test: {ok}/{total} ok, plan time median "
+          f"{np.median(times) * 1000:.0f} ms, max {np.max(times) * 1000:.0f} ms")
+    return ok >= total - 2
+
+
 if __name__ == "__main__":
-    sys.exit(0 if (_self_test() & _tracker_self_test()) else 1)
+    sys.exit(0 if (_self_test() & _tracker_self_test() & _contact_self_test()) else 1)

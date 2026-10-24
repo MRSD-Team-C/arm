@@ -32,3 +32,9 @@ services:
       # LeRobot's motor calibration, where every script looks for it by default
       - ./calibration/lerobot:/root/.cache/huggingface/lerobot/calibration/robots/so_follower
     command: [python, -m, real.visual_servo, --remote, "udp:5005", --video-out, "raw:5600", --display, none]
+
+  # The same, touching AprilTag grid points instead (README, "AprilTag grid contact"):
+  #   docker compose run -d --name arm-servo --rm tag-servo
+  tag-servo:
+    extends: servo
+    command: [python, -m, real.tag_servo, --remote, "udp:5005", --video-out, "raw:5600", --display, none]

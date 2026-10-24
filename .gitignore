@@ -6,3 +6,5 @@ __pycache__/
 calibration/calibration_points.json
 calibration/camera_robot_calibration.json
 calibration/home_pose.json
+calibration/tag_pair.json
+calibration/grid_waypoints.json

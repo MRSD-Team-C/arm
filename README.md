@@ -6,7 +6,7 @@ servoing) for the SO-101 robot arm.
 ## 1. Layout
 
 ```
-so101/        Core library: IK solver, path planning, red-circle detector
+so101/        Core library: IK solver, path planning, red-circle and AprilTag grid detectors
 models/       URDF / MJCF robot models, MuJoCo scenes, STL meshes
 calibration/  Camera↔robot calibration data, LeRobot motor calibration backups
 sim/          MuJoCo simulation scripts
@@ -257,6 +257,46 @@ HTTP, or raw frames for the HDMI output); `real/teleop.py` reads the leader arm
 and turns its frames into follower commands. `tools/herelink_probe.py` measures a
 link's command latency and loss on its own.
 
+**AprilTag grid contact (`real.tag_servo`)**
+
+Instead of red circles, the target is a flat board with two 2 cm tag36h11
+tags and a grid of contact points around the reference tag. The tags give
+the board's full 6D pose, so each point is touched **perpendicular** to the
+surface. The second tag keeps the grid alive when the arm hides one tag.
+
+```
+python -m so101.apriltag_grid             # check: tags found, grid drawn, offset learned
+python -m real.tag_servo [--spacing-mm 50] [--half 2] [--standoff 0.05]
+                         [--contact-offset 0.005] [--max-angle-deg 15] [--dwell-s 1]
+python -m real.tag_servo --remote udp:5005 --video-out raw:5600 --display none
+python -m real.tag_servo --self-test      # offline: simulated arm, moving board
+```
+
+Show both tags together for a second the first time: their offset is saved
+to `calibration/tag_pair.json` (`--relearn` after moving a tag). Clicking grid
+points, in the window or the ground station, queues them as targets `#1`,
+`#2`, .... The arm takes them in order:
+
+1. Transit to a pre-contact pose `--standoff` out along the normal.
+2. Approach in a straight line along the normal to `--contact-offset` from the
+   surface (0 touches it).
+3. Dwell for `--dwell-s`.
+4. Retreat back out the same line.
+
+The contact pose is solved first, then the pre-contact pose. The gripper
+axis goes as close to the inward normal as the 5-DOF arm allows. It is exact
+in line with the arm and about 10° off for a point 5 cm to the side at 30 cm.
+Targets more than `--max-angle-deg` off are skipped, with the reason printed.
+
+The tag plane is the wall for `so101.wall_collision`, and the transit follows
+the board when it moves. During the approach and contact the line is frozen:
+if the board moves more than `--abort-m`, the arm backs out and tries again.
+On the ground station the `#` buttons are the queued targets (`#n` moves it to
+the front). **RELEASE** clears the queue, **STOP** clears it and goes home,
+and **TELEOP** and the RC trigger work as above. In the window, `u` removes
+the last target and `c` clears all. The spacing trackbar is locked while
+targets are queued.
+
 **Troubleshooting (`tools/`)**
 
 - `diagnose_shoulder_lift`: bounded lift stress test that logs load and
@@ -312,6 +352,10 @@ nohup tools/hdmi_out.sh > /tmp/hdmi_out.log 2>&1 &   # video to DP -> Herelink; 
 docker compose run -d --name arm-servo --rm servo
 docker logs -f arm-servo                   # optional
 ```
+
+For the AprilTag grid instead of red circles, run the `tag-servo` service
+(`docker compose run -d --name arm-servo --rm tag-servo`); everything else is
+the same.
 
 The arm steps to the home pose and waits for **START** from the ground station:
 
