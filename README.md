@@ -297,6 +297,16 @@ python -m real.tag_servo --remote udp:5005 --stream-port 8080 --display none
 python -m real.tag_servo --self-test
 ```
 
+On the Jetson over Herelink (Docker, from `~/arm`; see "Jetson + Herelink
+deployment" for the network and `tools/hdmi_out.sh`):
+
+```
+docker compose run -d --name arm-servo --rm tag-servo \
+  python -m real.tag_servo --remote udp:5005 --video-out raw:5600 --display none --contact-offset 0.02
+# then, on the laptop:
+python -m real.ground_station --video rtsp://192.168.42.129:8554/fpv_stream --link udp:192.168.144.20:5005
+```
+
 Show both tags together for a second the first time: their offset is saved
 to `calibration/tag_pair.json` (`--relearn` after moving a tag). Clicking grid
 points, in the window or the ground station, queues them as targets `#1`,
