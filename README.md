@@ -275,6 +275,28 @@ python -m real.tag_servo --remote udp:5005 --video-out raw:5600 --display none
 python -m real.tag_servo --self-test      # offline: simulated arm, moving board
 ```
 
+Quick start:
+
+```
+cd /home/teamc/VisualServoing_ArmIK
+conda activate lerobot
+
+# check the camera and grid (the arm doesn't move)
+python -m so101.apriltag_grid
+
+# arm, local window, first run stopping 2 cm short of the board
+python -m real.tag_servo --contact-offset 0.02
+
+# normal run (stops 5 mm from the surface)
+python -m real.tag_servo
+
+# with the ground station
+python -m real.tag_servo --remote udp:5005 --stream-port 8080 --display none
+
+# offline check, no hardware
+python -m real.tag_servo --self-test
+```
+
 Show both tags together for a second the first time: their offset is saved
 to `calibration/tag_pair.json` (`--relearn` after moving a tag). Clicking grid
 points, in the window or the ground station, queues them as targets `#1`,
