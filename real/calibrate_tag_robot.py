@@ -13,12 +13,18 @@ sit on it, with the rod's axis (tool +Z) along the board's inward normal
   dD, dL          corrections to D (wrist_flex axis -> servo A axis, 120 mm)
                   and L (servo A axis -> face, 42 mm)
   dB, dA          zero offsets: true joint angle = reading + offset
+  d_lift, d_elbow, d_wflex
+                  the same for shoulder_lift, elbow_flex, wrist_flex (group
+                  "arm"); their lerobot zeros were found several degrees off.
+                  shoulder_pan's is left out: the camera rotation absorbs it.
 Angles are weighted --angle-weight m/rad against positions.
 
     conda activate lerobot
     python -m real.calibrate_tag_robot                 # fit, report, save
     python -m real.calibrate_tag_robot --fix kin       # camera + scale only
+    python -m real.calibrate_tag_robot --fix len       # D and L held at the URDF's
     python -m real.calibrate_tag_robot --exclude 3 17  # drop bad captures
+    python -m real.calibrate_tag_robot --min-tags 2    # only captures that saw both tags
 """
 
 import argparse
@@ -35,9 +41,12 @@ CALIB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file_
 IN_PATH = os.path.join(CALIB_DIR, "tag_calibration_points.json")
 OUT_PATH = os.path.join(CALIB_DIR, "tag_robot_calibration.json")
 
-NAMES = ["rx", "ry", "rz", "tx", "ty", "tz", "log_k", "dD", "dL", "dB", "dA"]
-GROUPS = {"cam": range(0, 6), "scale": [6], "kin": [7, 8, 9, 10], "len": [7, 8], "zero": [9, 10]}
+NAMES = ["rx", "ry", "rz", "tx", "ty", "tz", "log_k", "dD", "dL", "dB", "dA", "d_lift", "d_elbow", "d_wflex"]
+GROUPS = {"cam": range(0, 6), "scale": [6], "kin": range(7, 14), "len": [7, 8], "zero": [9, 10],
+          "arm": [11, 12, 13]}
 B, A = 4, 5   # wrist_roll, rod_tilt in the chain's joint order
+ARM = [1, 2, 3]   # shoulder_lift, elbow_flex, wrist_flex
+OFFSET_JOINTS = [(1, 11), (2, 12), (3, 13), (B, 9), (A, 10)]   # (chain joint, parameter)
 
 
 def rotvec(w):
@@ -71,8 +80,8 @@ class Model:
         R = R0 @ rotvec(p[0:3])
         c = self.chain_for(p)
         q = self.q.copy()
-        q[:, B] += p[9]
-        q[:, A] += p[10]
+        for j, k in OFFSET_JOINTS:
+            q[:, j] += p[k]
         T = np.array([c.fk(qi) for qi in q])
         circle = np.exp(p[6]) * self.cam @ R.T + p[3:6]
         return T[:, :3, 3], T[:, :3, 2], circle, self.normal @ R.T
@@ -128,13 +137,14 @@ def main():
     ap.add_argument("--out", default=OUT_PATH)
     ap.add_argument("--fix", nargs="*", default=[], choices=sorted(GROUPS), help="parameter groups held at nominal")
     ap.add_argument("--exclude", nargs="*", type=int, default=[], help="capture indices to leave out")
+    ap.add_argument("--min-tags", type=int, default=1, help="leave out captures that saw fewer board tags")
     ap.add_argument("--angle-weight", type=float, default=0.05, help="m per rad of axis misalignment")
     ap.add_argument("--no-save", action="store_true")
     args = ap.parse_args()
 
     data = json.load(open(args.path))
-    points = [p for n, p in enumerate(data["points"]) if n not in set(args.exclude)]
-    kept = [n for n in range(len(data["points"])) if n not in set(args.exclude)]
+    kept = [n for n, p in enumerate(data["points"]) if n not in set(args.exclude) and len(p["tags"]) >= args.min_tags]
+    points = [data["points"][n] for n in kept]
     if len(points) < 8:
         raise SystemExit(f"only {len(points)} captures -- collect ~40 over several board poses first")
     chain = Chain(ROD_URDF, tip=ROD_TIP_LINK)
@@ -179,10 +189,11 @@ def main():
     print("kinematics (std):")
     print(f"  D = {model.D(p) * 1e3:.1f} mm (nominal 120.0, ±{std.get('dD', 0) * 1e3:.1f})"
           f"   L = {(model.L0 + p[8]) * 1e3:.1f} mm (nominal 42.0, ±{std.get('dL', 0) * 1e3:.1f})")
-    print(f"  wrist_roll zero offset {np.degrees(p[9]):+.2f} deg (±{np.degrees(std.get('dB', 0)):.2f}),"
-          f"  rod_tilt zero offset {np.degrees(p[10]):+.2f} deg (±{np.degrees(std.get('dA', 0)):.2f})")
-    ticks = np.round(np.array([p[9], p[10]]) * 4096 / (2 * np.pi)).astype(int)
-    print(f"  as Homing_Offset changes: wrist_roll {-ticks[0]:+d}, gripper (A) {-ticks[1]:+d} ticks")
+    offsets = {chain.names[j]: float(np.degrees(p[k])) for j, k in OFFSET_JOINTS}
+    print("  zero offsets (true = reading + offset), deg: " + "  ".join(
+        f"{chain.names[j]} {np.degrees(p[k]):+.2f} (±{np.degrees(std.get(NAMES[k], 0)):.2f})" for j, k in OFFSET_JOINTS))
+    print("  as Homing_Offset changes (ticks, not applied): " + "  ".join(
+        f"{chain.names[j]} {-round(p[k] * 4096 / (2 * np.pi)):+d}" for j, k in OFFSET_JOINTS))
 
     if args.no_save:
         return
@@ -194,9 +205,12 @@ def main():
         "tag_scale_k": k, "tag_size_m": data["board"]["tag_size_m"],
         "effective_tag_size_m": k * data["board"]["tag_size_m"],
         "kinematics": {"D_m": model.D(p), "L_m": model.L0 + p[8],
-                       "wrist_roll_zero_offset_deg": float(np.degrees(p[9])),
-                       "rod_tilt_zero_offset_deg": float(np.degrees(p[10]))},
-        "free": [NAMES[k] for k in free], "captures": len(points), "excluded": args.exclude,
+                       "joint_zero_offsets_deg": offsets,
+                       "note": "model joint angle = servo reading + offset (applied in software, not in the servos)",
+                       "wrist_roll_zero_offset_deg": offsets["wrist_roll"],
+                       "rod_tilt_zero_offset_deg": offsets["rod_tilt"]},
+        "free": [NAMES[k] for k in free], "captures": len(points), "used": kept, "excluded": args.exclude,
+        "min_tags": args.min_tags,
         "position_rms_mm": float(np.sqrt(np.mean(pos_err ** 2))), "loo_rms_mm": float(np.sqrt(np.mean(loo ** 2))),
         "axis_rms_deg": float(np.sqrt(np.mean(ang_err ** 2))),
     }
