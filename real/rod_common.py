@@ -1,0 +1,143 @@
+"""Shared pieces of the rod arm's camera-driven scripts (real.hover_test, real.rod_servo).
+
+  Calibration     calibration/tag_robot_calibration.json (real/calibrate_tag_robot.py):
+                  camera -> base, tag scale k, rod lengths D and L, and joint zero
+                  offsets, applied in software: model angle = servo reading + offset
+  plan_contact    wall-safe path to a perpendicular contact pose: IK with the rod's
+                  spare DOF pulled to ROD_Q_REST, straight approach along the normal,
+                  transit around the wall (so101.wall_collision)
+  make_robot / start_robot
+                  the rod follower with the visual-servo motor setup
+"""
+
+import json
+import os
+
+import numpy as np
+
+from so101.ik import Chain, ROD_Q_REST, ROD_TIP_LINK, ROD_URDF, ik_approach
+from so101.wall_collision import plan_line, plan_to_joints
+
+CALIB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "calibration")
+CALIB_PATH = os.path.join(CALIB_DIR, "tag_robot_calibration.json")
+BOARD_PATH = os.path.join(CALIB_DIR, "tag_board.json")
+ARM_PORT = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B7A000362-if00"
+PORT = ARM_PORT if os.path.exists(ARM_PORT) else "/dev/ttyACM0"
+ROBOT_ID = "my_awesome_follower_arm"
+
+
+class PlanError(Exception):
+    pass
+
+
+class Calibration:
+    """Camera->base, tag scale, rod lengths and joint zero offsets.
+
+    Camera points from tag poses scale by k: base = R (k c) + t. D435 depth points
+    are metric already (the fit's depth check agrees with k): base = R c + t.
+    """
+
+    def __init__(self, path=CALIB_PATH):
+        c = json.load(open(path))
+        self.R, self.t, self.k = np.array(c["R"]), np.array(c["t"]), float(c["tag_scale_k"])
+        self.tag_size_m = float(c["tag_size_m"])
+        kin = c["kinematics"]
+        self.D, self.L = float(kin["D_m"]), float(kin["L_m"])
+        self.offsets_deg = kin.get("joint_zero_offsets_deg") or {
+            "wrist_roll": kin["wrist_roll_zero_offset_deg"], "rod_tilt": kin["rod_tilt_zero_offset_deg"]}
+        self.summary = (f"{c['captures']} captures, rms {c['position_rms_mm']:.1f} mm, LOO {c['loo_rms_mm']:.1f} mm, "
+                        f"k {self.k:.4f}")
+
+    def to_base(self, p_cam):
+        """Tag-pose camera point(s) -> base."""
+        return (self.k * np.asarray(p_cam)) @ self.R.T + self.t
+
+    def to_cam(self, p_base):
+        """Base point(s) -> tag-pose camera frame (same pixels as the metric frame)."""
+        return ((np.asarray(p_base) - self.t) @ self.R) / self.k
+
+    def to_cam_metric(self, p_base):
+        """Base point(s) -> metric camera frame (depth)."""
+        return (np.asarray(p_base) - self.t) @ self.R
+
+    def chain(self):
+        """(chain with the fitted D and L and narrowed limits, offsets rad, reading limits lo, hi rad).
+
+        The chain works in model angles. Its limits are those model angles whose servo
+        readings (model - offset) stay inside the URDF limits."""
+        chain = Chain(ROD_URDF, tip=ROD_TIP_LINK)
+        j = {x["name"]: x for x in chain.path}
+        j["rod_tilt"]["T"][2, 3] = -(self.D + j["wrist_roll"]["T"][1, 3])   # D runs from wrist_flex's axis
+        j["rod_tip_joint"]["T"][2, 3] = -self.L
+        off = np.radians([self.offsets_deg.get(n, 0.0) for n in chain.names])
+        lo, hi = chain.lower.copy(), chain.upper.copy()
+        chain.lower, chain.upper = np.maximum(lo, lo + off), np.minimum(hi, hi + off)
+        return chain, off, lo, hi
+
+
+def plan_contact(chain, model, q_start, point, n, offset, standoff, max_angle_deg, prefix=(), min_line=0.01):
+    """Wall-safe path to put the rod's face `offset` out from `point` on a surface
+    with outward normal `n` (base frame), the rod's axis along -n.
+
+    The contact pose is solved first (IK seeded from q_start, spare DOF pulled to
+    ROD_Q_REST); a straight line along the normal leads back out to `standoff`
+    (shorter where joint limits stop it, down to min_line); the transit to that
+    pre-contact pose goes around the wall (`model`, an ArmCollisionModel). With
+    `prefix` (waypoints starting at q_start, e.g. a back-out) the transit starts
+    from its end.
+
+    Returns dict(prefix, transit, line (contact -> pre-contact), q_contact, q_pre,
+    angle_deg, kind, standoff_m); raises PlanError with the reason.
+    """
+    n = np.asarray(n, dtype=float)
+    n = n / np.linalg.norm(n)
+    point = np.asarray(point, dtype=float)
+    q_c, ok, err, ang = ik_approach(chain, point + offset * n, -n, q0=q_start, q_rest=ROD_Q_REST)
+    if not ok:
+        raise PlanError(f"out of reach ({err * 1e3:.0f} mm short)")
+    if np.degrees(ang) > max_angle_deg:
+        raise PlanError(f"the rod only gets within {np.degrees(ang):.1f} deg of the normal there")
+    if model.violation(q_c) > 0:
+        raise PlanError("the arm would come within the clearance of the wall there")
+    line = plan_line(chain, model, q_c, point + standoff * n, -n, min_length=min(min_line, standoff - offset))
+    if line is None:
+        raise PlanError("no straight approach along the normal (joint limits or the wall)")
+    start = prefix[-1] if len(prefix) else q_start
+    transit = plan_to_joints(chain, model, start, line["q_goal"])
+    if transit is None:
+        raise PlanError("no wall-safe path to the approach point")
+    return dict(prefix=list(prefix), transit=transit["waypoints"], line=line["waypoints"], q_contact=q_c,
+                q_pre=line["q_goal"], angle_deg=float(np.degrees(ang)), kind=transit["kind"],
+                standoff_m=offset + line["length_m"])
+
+
+def make_robot(port=PORT, max_relative_deg=None, release_on_exit=False):
+    """SO101RodFollower; max_relative_deg caps each joint's command relative to its measured position."""
+    from lerobot.robots.so_follower import SO101FollowerConfig
+    from real.rod_follower import SO101RodFollower, motor
+
+    names = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "rod_tilt"]
+    return SO101RodFollower(SO101FollowerConfig(
+        port=port, id=ROBOT_ID,
+        max_relative_target=None if max_relative_deg is None else {motor(j): max_relative_deg for j in names},
+        disable_torque_on_disconnect=release_on_exit,
+    ))
+
+
+def start_robot(robot):
+    """Torque on, holding where the arm is, with the visual servo's gains on the heavy joints.
+
+    The bus must be connected (robot.bus.connect()). The servos go limp for a moment
+    while they are configured."""
+    from real.visual_servo import HEAVY_JOINTS_PID
+
+    if not robot.bus.is_calibrated:
+        robot.bus.disconnect(disable_torque=False)
+        raise SystemExit("motor calibration differs from the calibration file -- run tools.write_wrist_ab_calibration")
+    robot.bus.sync_write("Goal_Position", robot.bus.sync_read("Present_Position"))
+    robot.configure()
+    with robot.bus.torque_disabled():
+        for m, (kp, ki, kd) in HEAVY_JOINTS_PID.items():
+            robot.bus.write("P_Coefficient", m, kp)
+            robot.bus.write("I_Coefficient", m, ki)
+            robot.bus.write("D_Coefficient", m, kd)
