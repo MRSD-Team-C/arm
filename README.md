@@ -396,8 +396,11 @@ docker logs -f arm-servo                   # optional; a "perf:" line every 5 s
 ```
 
 `servo` runs `real.rod_servo`: click a point of the tag board in the ground
-station and the rod holds 5 mm off it. TELEOP and the grid sliders are refused
-on the rod arm for now. The old gripper-arm scripts (`visual_servo`,
+station and the rod holds 5 mm off it. With the leader arm on the laptop
+(`--leader-port`), START then TELEOP makes the arm follow it: its wrist roll
+turns B, its gripper handle tilts the rod (half open = straight); AUTO hands
+back (hold, then home). No wall avoidance in teleop. The grid sliders are
+refused. The old gripper-arm scripts (`visual_servo`,
 `tag_servo`) have no service: they would drive servo 6 as a gripper.
 
 **Home pose (rod arm, once per mount).** `calibration/home_pose.json` is per

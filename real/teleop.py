@@ -90,10 +90,14 @@ class LeaderStreamer:
 class TeleopFollower:
     """Robot side: the follower's next command (deg, JOINTS order) from the newest leader frame."""
 
-    def __init__(self, lower_deg, upper_deg, step_deg, align_step_deg, max_lag_deg):
-        """lower_deg / upper_deg: limits of the 5 arm joints (the gripper's are 0-100)."""
-        self.lower = np.append(lower_deg, 0.0)
-        self.upper = np.append(upper_deg, 100.0)
+    def __init__(self, lower_deg, upper_deg, step_deg, align_step_deg, max_lag_deg, gripper=True):
+        """lower_deg / upper_deg: limits of the 5 arm joints (the gripper's are 0-100).
+        gripper=False (the rod arm, real.rod_teleop): all 6 are arm joints in deg, with
+        their limits in lower_deg / upper_deg, the same rate and the lag check."""
+        self.lower = np.append(lower_deg, 0.0) if gripper else np.array(lower_deg, float)
+        self.upper = np.append(upper_deg, 100.0) if gripper else np.array(upper_deg, float)
+        self.arm = slice(0, 5) if gripper else slice(0, 6)  # the joints held back by lag
+        self.gripper = gripper
         self.step_deg, self.align_step_deg, self.max_lag_deg = step_deg, align_step_deg, max_lag_deg
         self.cmd = None        # last command, 6 values
         self.aligned = False
@@ -110,18 +114,20 @@ class TeleopFollower:
         self.aligned, self.stale = False, False
 
     def update(self, q_meas, leader_q, leader_age_s):
-        """Next command, given the measured arm joints (5, deg) and the newest leader frame."""
+        """Next command, given the measured arm joints (5, deg; 6 without gripper) and the
+        newest leader frame (or, without gripper, the goal it maps to)."""
         self.stale = leader_q is None or leader_age_s > STALE_S
         if self.stale:
             return self.cmd.copy()
         goal = np.clip(np.asarray(leader_q, float), self.lower, self.upper)
         delta = goal - self.cmd
         step = np.full(len(JOINTS), self.step_deg if self.aligned else self.align_step_deg)
-        step[-1] = GRIP_STEP
-        if np.max(np.abs(self.cmd[:-1] - q_meas)) > self.max_lag_deg:
-            step[:-1] = 0.0  # let the arm catch up first
+        if self.gripper:
+            step[-1] = GRIP_STEP
+        if np.max(np.abs(self.cmd[self.arm] - q_meas)) > self.max_lag_deg:
+            step[self.arm] = 0.0  # let the arm catch up first
         self.cmd = self.cmd + np.clip(delta, -step, step)
-        self.err = float(np.max(np.abs(goal[:-1] - self.cmd[:-1])))
+        self.err = float(np.max(np.abs(goal[self.arm] - self.cmd[self.arm])))
         if not self.aligned and self.err <= ALIGN_TOL_DEG:
             self.aligned = True
         return self.cmd.copy()
@@ -160,6 +166,18 @@ def _self_test():
     f.engage(held)
     cmd = f.update(held[:-1], [0, -20, 0, 0, 0, 45], 0.0)
     assert np.isclose(cmd[0], 99) and f.state == "aligning", cmd
+
+    # without gripper (rod arm): joint 6 is an arm joint -- its limits, rate and lag check
+    r = TeleopFollower(np.full(6, -85.0), np.full(6, 85.0), step_deg=4.0, align_step_deg=1.0,
+                       max_lag_deg=10.0, gripper=False)
+    r.engage(np.zeros(6))
+    cmd = r.update(np.zeros(6), [0, 0, 0, 0, 0, 120], 0.0)
+    assert np.allclose(cmd, [0, 0, 0, 0, 0, 1]) and r.state == "aligning", cmd
+    held = r.update(np.array([0, 0, 0, 0, 0, -15.0]), [0, 0, 0, 0, 0, 120], 0.0)  # joint 6 lags
+    assert np.allclose(held, cmd), held
+    for _ in range(100):
+        cmd = r.update(cmd, [0, 0, 0, 0, 0, 120], 0.0)
+    assert np.isclose(cmd[5], 85) and r.aligned, cmd
 
     # the streamer sends at its rate, and survives read errors
     class FakeLeader:

@@ -49,9 +49,19 @@ Controls (video window):
 
 Remote operation (--remote, real.ground_station), as real.visual_servo: start;
 stop (release + home now); release; reset wall; a click on the video picks the
-target under it. Teleop is refused for now (the leader's gripper -> rod_tilt
-mapping is not done). --mavlink, --video-out and --stream-port as in
+target under it. --mavlink, --video-out and --stream-port as in
 real.visual_servo.
+
+Teleop (ground station TELEOP, with its --leader-port; only while started): the
+target is released (backing out of a contact first), then the arm follows the
+operator's SO-101 leader arm -- at --max-step-deg until within 3 deg of it, then
+at up to --teleop-step-deg per tick (real.teleop.TeleopFollower), inside the
+chain's limits. No wall avoidance in teleop: steer by the video. Leader -> rod
+arm (leader_to_rod): joints 1-4 as they are, B = leader roll + --roll-offset-deg,
+rod_tilt = (grip - 50) / 50 * --tilt-range-deg (half-open handle: straight rod).
+AUTO hands back: hold, home after --home-after-s unless a point is clicked (or
+back away first if the wall is in the clearance). STOP, the link or the leader
+frames dropping for --link-timeout-s, or the RC switch: home now.
 
     conda activate lerobot
     python -m real.rod_servo
@@ -79,6 +89,10 @@ WIN = "Rod servo"
 CLICK_PX = 40
 ESCAPE_M = 0.06            # back-off distance when the wall comes into the arm's clearance
 CONTACT_VIOLATION_M = 0.002  # at contact: back out when the wall comes this far into the clearance
+# Teleop: B = leader wrist roll + this. B's zero moved when its Homing_Offset was
+# rewritten (1705 -> -374, degree midpoint 2047.5 -> 2047), so the leader's wrist and
+# B still turn alike: the old home's roll, 85 deg, is B = -92.
+ROLL_OFFSET_DEG = -177.27
 
 
 # ------------------------------------------------------------ targets
@@ -143,6 +157,21 @@ def plan_job(model, q, point, n, params):
         return None, str(e)
 
 
+def leader_to_rod(q_leader, lo_deg, hi_deg, tilt_range_deg, roll_offset_deg=ROLL_OFFSET_DEG):
+    """Rod-arm servo readings (deg, chain order) for a leader frame (deg; gripper 0-100).
+
+    The leader is unchanged, so its angles are the old gripper arm's: joints 1-4 as
+    they are; B = roll + roll_offset_deg, outside B's reading limits lo_deg[4]..hi_deg[4]
+    the nearer one around the circle; A = (grip - 50) / 50 * tilt_range_deg, so a
+    half-open handle keeps the rod straight (tilt_range_deg 0 holds A at 0)."""
+    q = np.array(q_leader[:5], dtype=float)
+    b = (q[4] + roll_offset_deg + 180.0) % 360.0 - 180.0
+    if not lo_deg[4] <= b <= hi_deg[4]:
+        b = lo_deg[4] if (lo_deg[4] - b) % 360.0 < (b - hi_deg[4]) % 360.0 else hi_deg[4]
+    q[4] = b
+    return np.append(q, (q_leader[5] - 50.0) / 50.0 * tilt_range_deg)
+
+
 class InlinePlanner:
     """Plans right away in this process (the self-test); main() uses a worker process."""
 
@@ -194,6 +223,16 @@ class RodSequencer:
 
     def request_home(self):
         self.go_home = True
+
+    def take_over(self, q_cmd, now):
+        """Teleop is driving the arm (to q_cmd, model angles): no target, plan or path.
+        Handed back, the arm holds there, then goes home after --home-after-s -- as
+        after a release -- or first backs away if the wall is in its clearance."""
+        self.state, self.path, self.target, self.pending = "idle", None, None, None
+        self.point = self.n = None
+        self.cmd = np.array(q_cmd, dtype=float)
+        self.at_home, self.go_home, self.reached, self.failure = False, False, False, None
+        self.last_active = now
 
     def _warn_once(self, key, text):
         if key not in self._warned:
@@ -604,6 +643,12 @@ def main():
     g.add_argument("--max-step-deg", type=float, default=1.0, help="per-tick joint change along a transit")
     g.add_argument("--approach-step-deg", type=float, default=0.5, help="per-tick joint change on straight lines")
     g.add_argument("--max-lag-deg", type=float, default=10.0, help="pause while a joint lags its command more")
+    g = p.add_argument_group("teleop (ground station TELEOP, leader arm)")
+    g.add_argument("--teleop-step-deg", type=float, default=4.0,
+                   help="per-tick joint change once caught up with the leader (until then --max-step-deg)")
+    g.add_argument("--tilt-range-deg", type=float, default=85.0,
+                   help="rod_tilt at a closed / fully open leader gripper is -/+ this (0: held at 0)")
+    g.add_argument("--roll-offset-deg", type=float, default=ROLL_OFFSET_DEG, help="B = leader wrist roll + this")
     g = p.add_argument_group("operation")
     g.add_argument("--remote", metavar="SPEC", default=None, help="ground station link, e.g. udp:5005")
     g.add_argument("--link-timeout-s", type=float, default=3.0)
@@ -631,6 +676,7 @@ def main():
     from real.collect_tag_calibration import board_pose, tag_corners
     from real.home_pose import load_home, move_to_home
     from real.remote_link import open_command_link
+    from real.teleop import TeleopFollower
     from real.rod_common import make_robot, start_robot
     from real.rod_follower import action, motor, read_q
     from real.tag_servo import PoseFilter
@@ -660,7 +706,8 @@ def main():
     raw_out = RawFrameServer(raw_port) if raw_port else None
     trigger = trigger_from_args(args.mavlink, args) if args.mavlink else None
 
-    robot = make_robot(args.port, max(args.max_step_deg, args.approach_step_deg) + args.max_lag_deg,
+    robot = make_robot(args.port, max(args.max_step_deg, args.approach_step_deg, args.teleop_step_deg)
+                       + args.max_lag_deg,
                        release_on_exit=True)
     robot.bus.connect()
     start_robot(robot)
@@ -699,6 +746,11 @@ def main():
 
     started = link is None
     rc_ok, rc_why = trigger is None, "no trigger"
+    # mode "teleop": the leader arm drives the arm (model angles = leader readings + off);
+    # engaged once the sequencer has backed out of any contact
+    mode, teleop_engaged = "auto", False
+    teleop = TeleopFollower(np.degrees(chain.lower), np.degrees(chain.upper), args.teleop_step_deg,
+                            args.max_step_deg, args.max_lag_deg, gripper=False)
     stop = []
     signal.signal(signal.SIGTERM, lambda *_: stop.append("SIGTERM"))
     clicks = []
@@ -749,11 +801,12 @@ def main():
 
             # --- selection: clicks, the ground station, start / stop, the flight controller
             def stop_arm(why):
-                nonlocal target, started
+                nonlocal target, started, mode
                 print(f"{why} -- releasing the target and returning home")
                 target = None
                 seq.request_home()
                 started = link is None
+                mode = "auto"
 
             def pick(u, v):
                 nonlocal target, next_n
@@ -767,7 +820,9 @@ def main():
 
             allowed = started and rc_ok
             for x, y in clicks:
-                if allowed:
+                if mode == "teleop":
+                    print("click ignored: teleop mode")
+                elif allowed:
                     pick(x, y)
                 else:
                     print("click ignored: " + ("not started" if rc_ok else "the flight controller says stop"))
@@ -790,9 +845,21 @@ def main():
                     if target is not None:
                         print("remote: target released")
                     target = None
-                elif c.op == "mode":
-                    if c.mode == "teleop":
-                        results[c.seq] = "teleop is disabled on the rod arm for now"
+                elif c.op == "mode" and c.mode == "teleop" and mode != "teleop":
+                    leader = link.leader()
+                    if not allowed:
+                        results[c.seq] = "not started" if rc_ok else "rc stop"
+                    elif leader is None or now - leader.t > args.link_timeout_s:
+                        results[c.seq] = "no leader arm data"
+                        print("remote: teleop refused -- no leader arm frames from the ground station")
+                    else:
+                        print("remote: TELEOP -- following the leader arm (slowly until caught up)")
+                        mode, target, teleop_engaged = "teleop", None, False
+                elif c.op == "mode" and c.mode == "auto" and mode == "teleop":
+                    print(f"remote: AUTO -- holding; home in {args.home_after_s:.0f} s unless a point is clicked")
+                    mode = "auto"
+                elif c.op in ("select_at", "select_id") and mode == "teleop":
+                    results[c.seq] = "teleop mode"
                 elif c.op == "grid":
                     results[c.seq] = "no grid: the board's circles are fixed"
                 elif c.op in ("select_at", "select_id") and not allowed:
@@ -829,7 +896,21 @@ def main():
                                   calib.to_cam_metric(anchor) if anchor is not None else None,
                                   arm_skeleton(chain, q)[0])
             perf.lap("wall")
-            q_cmd = seq.tick(now, q, frame if allowed else None, wall, target if allowed else None)
+            q_cmd = None
+            if mode == "teleop":
+                leader = link.leader()
+                if leader is None or now - leader.t > args.link_timeout_s:
+                    stop_arm(f"TELEOP: no leader arm frames for {args.link_timeout_s:.0f} s")
+                elif teleop_engaged or seq.state not in ("contact", "backout"):
+                    if not teleop_engaged:  # from the last command, so the arm doesn't jump
+                        teleop.engage(np.degrees(seq.cmd if seq.cmd is not None else q))
+                        teleop_engaged = True
+                    goal = leader_to_rod(leader.q, np.degrees(lo), np.degrees(hi), args.tilt_range_deg,
+                                         args.roll_offset_deg) + np.degrees(off)
+                    q_cmd = np.radians(teleop.update(np.degrees(q), goal, now - leader.t))
+                    seq.take_over(q_cmd, now)
+            if q_cmd is None:  # also while teleop waits for the back-out of a contact (target released)
+                q_cmd = seq.tick(now, q, frame if allowed else None, wall, target if allowed else None)
             perf.lap("seq")
             robot.send_action(action(names, q_cmd - off))
             perf.lap("arm_write")
@@ -841,9 +922,11 @@ def main():
                 link.send_status(dict(
                     selected=target.n if target is not None else None,
                     target_visible=frame is not None, visible=[target.n] if target is not None and frame else [],
-                    plan=seq.describe(), wall=wall is not None,
+                    plan="teleop" if mode == "teleop" else seq.describe(), wall=wall is not None,
                     started=started, rc="off" if trigger is None else "ok" if rc_ok else "stop",
-                    mode="auto", teleop=None, teleop_err=None))
+                    mode=mode, teleop=(teleop.state if teleop_engaged else "backing out first")
+                    if mode == "teleop" else None,
+                    teleop_err=round(teleop.err) if mode == "teleop" and teleop_engaged else None))
             if streamer is not None:
                 streamer.publish(color)
             if raw_out is not None:
@@ -1000,8 +1083,46 @@ def _self_test():
           and "released and home" in events and worst_body <= 1e-4 and len(contact_err) > 50
           and np.median(ce[:, 0]) < 0.003 and ce[:, 1].max() < params.max_angle_deg + 1
           and any("target jumped" in s for s in logs) and any("going home" in s or "board lost" in s for s in logs))
+    ok = _teleop_self_test(chain, off, lo, hi, q_home) and ok
     print("rod servo self-test:", "ok" if ok else "FAILED")
     return ok
+
+
+def _teleop_self_test(chain, off, lo, hi, q_home):
+    """The leader mapping, and teleop taking the arm over and handing it back (AUTO: home)."""
+    from real.teleop import TeleopFollower
+
+    lo_d, hi_d = np.degrees(lo), np.degrees(hi)
+    rod = lambda q, tilt=85.0: leader_to_rod(q, lo_d, hi_d, tilt)  # noqa: E731
+    checks = [
+        np.allclose(rod([-4.4, 2.8, 96.0, -74.9, 84.97, 50]), [-4.4, 2.8, 96.0, -74.9, -92.3, 0], atol=0.01),
+        np.isclose(rod([0, 0, 0, 0, 90, 0])[5], -85) and np.isclose(rod([0, 0, 0, 0, 90, 100])[5], 85),
+        rod([0, 0, 0, 0, 90, 100], tilt=0.0)[5] == 0,
+        np.isclose(rod([0, 0, 0, 0, 82.27, 50])[4], lo_d[4]) and np.isclose(rod([0, 0, 0, 0, -177.73, 50])[4], hi_d[4]),
+        rod([0, 0, 0, 0, -10, 50])[4] == lo_d[4] and rod([0, 0, 0, 0, -150, 50])[4] == hi_d[4],  # nearer limit
+    ]
+    # leader 10 deg off home on every joint (servo readings), rod tilted 20 deg
+    home_r = np.degrees(q_home - off)
+    leader = list(home_r[:4] + [10, -10, 10, 10]) + [home_r[4] + 10 - ROLL_OFFSET_DEG, 50 + 20 / 85 * 50]
+    goal = np.clip(rod(leader) + np.degrees(off), np.degrees(chain.lower), np.degrees(chain.upper))
+    seq = RodSequencer(chain, Params(home_after_s=1.0), q_home, log=lambda s: None)
+    teleop = TeleopFollower(np.degrees(chain.lower), np.degrees(chain.upper), 4.0, 1.0, 10.0, gripper=False)
+    q, now = q_home.copy(), 0.0
+    seq.tick(now, q, None, None, None)
+    teleop.engage(np.degrees(seq.cmd))
+    for _ in range(90):   # 3 s of teleop
+        now += 1 / 30
+        cmd = np.radians(teleop.update(np.degrees(q), rod(leader) + np.degrees(off), 0.0))
+        seq.take_over(cmd, now)
+        q = q + np.clip(cmd - q, -np.radians(3), np.radians(3))
+    checks += [teleop.aligned, np.allclose(np.degrees(q), goal, atol=0.01), seq.state == "idle",
+               seq.target is None and not seq.at_home]
+    for _ in range(150):  # AUTO: hold for home_after_s, then home
+        now += 1 / 30
+        q = q + np.clip(seq.tick(now, q, None, None, None) - q, -np.radians(3), np.radians(3))
+    checks += [seq.at_home, np.allclose(q, q_home, atol=1e-6)]
+    print(f"teleop: {sum(map(bool, checks))}/{len(checks)} checks")
+    return all(map(bool, checks))
 
 
 if __name__ == "__main__":
