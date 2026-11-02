@@ -8,3 +8,7 @@ calibration/camera_robot_calibration.json
 calibration/home_pose.json
 calibration/tag_pair.json
 calibration/grid_waypoints.json
+calibration/home_pose.json.bak
+calibration/tag_calibration_points.json
+calibration/tag_calibration_points.json.bak*
+calibration/tag_robot_calibration.json
