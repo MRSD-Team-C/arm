@@ -186,6 +186,8 @@ class RodSequencer:
         self.go_home = False
         self.reached = False
         self.angle_deg = None       # rod axis off the normal, planned
+        self.plan_s = []            # how long finished plans took (s), for --perf-s; the caller clears it
+        self._t_plan = None
         self._warned = set()
 
     # --- helpers
@@ -233,7 +235,7 @@ class RodSequencer:
     def _request(self, now, q, target, frame):
         point, n = frame.point(target.x), frame.normal
         future = self.planner.submit(plan_job, self.model, q, point, n, self.p)
-        self.pending = (future, target, point, n, self.model)
+        self.pending, self._t_plan = (future, target, point, n, self.model), now
         self.state, self.path, self.target = "planning", None, target
         return self._poll(now, q)
 
@@ -241,6 +243,7 @@ class RodSequencer:
         future, target, point, n, model = self.pending
         if not future.done():
             return self.cmd
+        self.plan_s.append(now - self._t_plan)
         self.pending, self.state, self.target = None, "idle", None
         try:
             plan, why = future.result()
@@ -524,6 +527,33 @@ def draw_overlay(img, intr, calib, chain, q, dets, corners, pose, board, circle_
         text(s, 25 + 24 * n, c)
 
 
+class Perf:
+    """Loop rate, mean ms per stage (lap() after each) and plan times, printed every
+    every_s -- to see what the loop costs next to other loads on the Jetson."""
+
+    def __init__(self, every_s):
+        self.every_s, self.t0, self.n, self.ms, self.t = every_s, time.time(), 0, {}, None
+
+    def lap(self, stage=None):
+        t = time.perf_counter()
+        if stage is not None:
+            self.ms[stage] = self.ms.get(stage, 0.0) + (t - self.t) * 1e3
+        self.t = t
+
+    def frame(self, plan_s):
+        """End of a frame; plan_s (RodSequencer.plan_s) is reported and cleared."""
+        self.n += 1
+        now = time.time()
+        if self.every_s <= 0 or now - self.t0 < self.every_s:
+            return
+        stages = "  ".join(f"{k} {v / self.n:.1f}" for k, v in self.ms.items())
+        plans = (f"  | plans {len(plan_s)}: mean {np.mean(plan_s):.2f} s, max {max(plan_s):.2f} s"
+                 if plan_s else "")
+        print(f"perf: {self.n / (now - self.t0):.1f} fps | ms/frame {stages}{plans}", flush=True)
+        self.t0, self.n, self.ms = now, 0, {}
+        plan_s.clear()
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     g = p.add_argument_group("target")
@@ -558,6 +588,8 @@ def main():
     g.add_argument("--display", choices=("window", "none"),
                    default="window" if os.environ.get("DISPLAY") else "none")
     g.add_argument("--port", default=PORT, help="serial port of the arm's motor bus")
+    g.add_argument("--perf-s", type=float, default=5.0,
+                   help="print the loop rate, ms per stage and plan times this often (0: never)")
     from real.mavlink_trigger import FC_PORT, add_trigger_args, trigger_from_args
     g.add_argument("--mavlink", metavar="DEVICE", default=FC_PORT or None)
     add_trigger_args(p)
@@ -647,9 +679,14 @@ def main():
     fps, t_prev, t_status = 0.0, time.time(), 0.0
     link_was_ok = False
     q = read_q(robot, names) + off
+    perf = Perf(args.perf_s)
     try:
         while not stop:
-            frames = align.process(pipeline.wait_for_frames(5000))
+            perf.lap()
+            frames = pipeline.wait_for_frames(5000)
+            perf.lap("wait")
+            frames = align.process(frames)
+            perf.lap("align")
             color_frame, depth_frame = frames.get_color_frame(), frames.get_depth_frame()
             if not color_frame or not depth_frame:
                 continue
@@ -663,6 +700,7 @@ def main():
             # --- board
             dets = detector.detect(color, intr)
             bp = board_pose(dets, corners, intr, K)
+            perf.lap("tags")
             pose, frame, facing_away, circle_uv = None, None, False, None
             if bp is not None:
                 R_n, t_n = bp[0], bp[1]
@@ -750,14 +788,19 @@ def main():
                 target = None
 
             # --- arm, wall, sequencer
+            perf.lap("select")
             q = read_q(robot, names) + off
+            perf.lap("arm_read")
             anchor = frame.point(target.x) if (frame is not None and target is not None) else (
                 frame.t if frame is not None else None)
             wall = tracker.update(depth_to_points(depth_m, intr),
                                   calib.to_cam_metric(anchor) if anchor is not None else None,
                                   arm_skeleton(chain, q)[0])
+            perf.lap("wall")
             q_cmd = seq.tick(now, q, frame if allowed else None, wall, target if allowed else None)
+            perf.lap("seq")
             robot.send_action(action(names, q_cmd - off))
+            perf.lap("arm_write")
 
             draw_overlay(color, intr, calib, chain, q, dets, corners, pose, board, circle_uv, target, seq, wall,
                          frame, facing_away, fps, local=link is None)
@@ -773,6 +816,8 @@ def main():
                 streamer.publish(color)
             if raw_out is not None:
                 raw_out.publish(color)
+            perf.lap("out")
+            perf.frame(seq.plan_s)
             if args.display == "window":
                 cv2.imshow(WIN, color)
                 key = cv2.waitKey(1) & 0xFF

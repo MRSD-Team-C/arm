@@ -1,4 +1,4 @@
-# Runtime image for the real-arm scripts (real/visual_servo.py) on a Jetson Orin
+# Runtime image for the real-arm scripts (real/rod_servo.py) on a Jetson Orin
 # Nano -- or any arm64 / x86-64 Linux box. CPU only: nothing here runs on the GPU
 # (torch is only imported by LeRobot's motor driver), so this is plain Debian, not
 # an L4T image, and needs no nvidia runtime. Every dependency is a prebuilt wheel,
@@ -33,4 +33,4 @@ COPY tools tools
 # calibration/ is per arm and per camera mount: compose.yaml mounts it from the host.
 
 ENV PYTHONUNBUFFERED=1
-CMD ["python", "-m", "real.visual_servo", "--remote", "udp:5005", "--video-out", "raw:5600", "--display", "none"]
+CMD ["python", "-m", "real.rod_servo", "--remote", "udp:5005", "--video-out", "raw:5600", "--display", "none"]

@@ -297,11 +297,12 @@ python -m real.tag_servo --remote udp:5005 --stream-port 8080 --display none
 python -m real.tag_servo --self-test
 ```
 
-On the Jetson over Herelink (Docker, from `~/arm`; see "Jetson + Herelink
-deployment" for the network and `tools/hdmi_out.sh`):
+On the Jetson over Herelink (old gripper arm only -- on the rod arm use
+`rod_servo`; Docker, from `~/arm`; see "Jetson + Herelink deployment" for the
+network and `tools/hdmi_out.sh`):
 
 ```
-docker compose run -d --name arm-servo --rm tag-servo \
+docker compose run -d --name arm-servo --rm servo \
   python -m real.tag_servo --remote udp:5005 --video-out raw:5600 --display none --contact-offset 0.02
 # then, on the laptop:
 python -m real.ground_station --video rtsp://192.168.42.129:8554/fpv_stream --link udp:192.168.144.20:5005
@@ -346,7 +347,8 @@ while targets are queued.
 ## 5. Jetson + Herelink deployment
 
 The arm, its D435 and the Jetson ride on the drone; the operator's laptop is
-on the ground. The Jetson runs `visual_servo` in Docker with no desktop: the
+on the ground. The Jetson runs `rod_servo` (the rod arm, `WRIST_ROD_NOTES.md`)
+in Docker with no desktop: the
 annotated video goes out of the Jetson's DisplayPort into the Herelink air
 unit's HDMI 1, and the ground station sends start / target / stop over the
 Herelink's Ethernet link.
@@ -385,16 +387,31 @@ or the controller sleeping): turn tethering back on and add it again.
 
 ```
 docker compose build servo                 # after every code change
+docker compose run --rm servo python -m real.save_home_pose   # once per arm mount, see below
 sudo systemctl stop gdm                    # free the display output (desktop is back after reboot,
                                            #   or: sudo systemctl start gdm)
-nohup tools/hdmi_out.sh > /tmp/hdmi_out.log 2>&1 &   # video to DP -> Herelink; waits for visual_servo
+systemd-run --user --unit=hdmi-out ~/arm/tools/hdmi_out.sh   # video to DP -> Herelink; waits for the servo
 docker compose run -d --name arm-servo --rm servo
-docker logs -f arm-servo                   # optional
+docker logs -f arm-servo                   # optional; a "perf:" line every 5 s
 ```
 
-For the AprilTag grid instead of red circles, run the `tag-servo` service
-(`docker compose run -d --name arm-servo --rm tag-servo`); everything else is
-the same.
+`servo` runs `real.rod_servo`: click a point of the tag board in the ground
+station and the rod holds 5 mm off it. TELEOP and the grid sliders are refused
+on the rod arm for now. The old gripper-arm scripts (`visual_servo`,
+`tag_servo`) have no service: they would drive servo 6 as a gripper.
+
+**Home pose (rod arm, once per mount).** `calibration/home_pose.json` is per
+setup and not in git. With the arm on its mount, turn it by hand (torque off)
+to a pose clear of everything, wrist_roll near -90 deg (inside -95..+5), and
+run `docker compose run --rm servo python -m real.save_home_pose`. It prints
+the saved angles and flags any outside the URDF limits. Without a home marked
+`"arm": "rod"`, rod_servo holds instead of going home (STOP, lost target, link
+loss).
+
+**Compute check next to VIO.** Each `perf:` line gives the loop rate, the mean
+ms per stage (`wait` for the camera = slack; `align`, `tags`, `wall` are the
+CPU work) and how long the plans took. Compare with VIO running and stopped,
+and watch `tegrastats` / `docker stats` alongside.
 
 The arm steps to the home pose and waits for **START** from the ground station:
 

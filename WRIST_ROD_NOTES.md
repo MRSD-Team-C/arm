@@ -130,7 +130,7 @@ The first script that moves the rod arm from the camera, used to judge the calib
 
 ### Home pose: [real/save_home_pose.py](real/save_home_pose.py)
 - Ported to the rod arm: SO101RodFollower; servo 6 stored in degrees as "gripper.pos"; marked `"arm": "rod"`; no torque change.
-- The old `home_pose.json` is from the gripper arm (wrist_roll +85°, gripper 0–100); it is kept as `.bak` on the first save. **It must be re-saved before using rod_servo**; rod_servo refuses an unmarked home and then holds instead of homing.
+- The old `home_pose.json` is from the gripper arm (wrist_roll +85°, gripper 0–100); it is kept as `.bak` on the first save. **It must be re-saved before using rod_servo**; rod_servo refuses an unmarked home and then holds instead of homing. `home_pose.json` is per setup and no longer in git (it was already in `.gitignore`): save it on each machine the arm is mounted to.
 
 ### Final VS: [real/rod_servo.py](real/rod_servo.py) (2026-11-02)
 User's choices: AprilTag board targets, collision wall from depth, continuous following at 5 mm, remote kept but teleop disabled, no start limit check, no "skip unreachable targets".
@@ -247,7 +247,8 @@ python -m real.calibrate_tag_robot [--fix kin] [--exclude N ...]
 4. **Clamp B's commands**: hardware allows +95° but the working range ends at +5°. rod_servo and hover_test only command inside the URDF limits (the chain's narrowed limits). `move_to_home` and any future teleop do not: clamp B to [−95°, +5°] in the driver too.
 5. **MuJoCo model**: update `so101_new_calib.xml` and friends for the new end effector.
 6. **IK speed**: ~340 ms per solve; rod_servo plans in a worker process so the video keeps going, but on the Jetson a plan may take seconds.
-7. **Git**: the model, driver, sliders and tag-board calibration are on `vs_april` (up to a87bdc9). The 2026-11-02 afternoon work (print scale, arm zero offsets, hover test, rod_servo) is on branch `rod-servo`. `rod-teleop` (another branch off a87bdc9) keeps its rod home in `calibration/rod_home_pose.json`, while rod_servo / save_home_pose use `home_pose.json` marked `"arm": "rod"`. **Settle on one before merging.**
+7. **Git**: the model, driver, sliders and tag-board calibration are on `vs_april` (up to a87bdc9). The 2026-11-02 afternoon work (print scale, arm zero offsets, hover test, rod_servo) is on branch `rod-servo`. The first `rod-teleop` branch (rod_home_pose.json) was deleted; the new `rod-teleop` branches off `rod-servo` and carries the Jetson deployment below. The home is `home_pose.json` marked `"arm": "rod"`, now per setup and out of git.
+8. **Jetson deployment (2026-11-02, branch `rod-teleop`)**: the rod arm is the only arm from now on. `compose.yaml`'s `servo` service and the Dockerfile's CMD run `rod_servo` (`--remote udp:5005 --video-out raw:5600 --display none`); the old `tag-servo` service is gone. The arm and camera calibration stay as on `rod-servo` (provisional `tag_robot_calibration.json`) until the arm is on the drone, then it is redone there. Safety as rod_servo: no start limit check, no driver clamp. `save_home_pose` uses the arm's by-id port. `rod_servo --perf-s` (default 5) prints the loop rate, ms per stage and plan times, to check whether the Jetson can run it next to VIO. Steps: build, save the home on the mount, run, compare the perf lines with VIO running and stopped.
 
 ---
 

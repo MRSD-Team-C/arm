@@ -22,11 +22,9 @@ import numpy as np
 from lerobot.robots.so_follower import SO101FollowerConfig
 
 from real.home_pose import HOME_PATH, save_home
+from real.rod_common import PORT, ROBOT_ID
 from real.rod_follower import SO101RodFollower, motor
 from so101.ik import Chain, ROD_TIP_LINK, ROD_URDF
-
-PORT = "/dev/ttyACM0"
-ROBOT_ID = "my_awesome_follower_arm"
 
 
 def main():
