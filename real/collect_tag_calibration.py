@@ -133,7 +133,11 @@ def main():
         if args.fresh:
             os.replace(OUT_PATH, OUT_PATH + ".bak")
         else:
-            points = json.load(open(OUT_PATH))["points"]
+            old = json.load(open(OUT_PATH))
+            if old.get("board") != board:
+                raise SystemExit(f"{OUT_PATH} was collected with a different {BOARD_PATH} (tag size or layout); "
+                                 "its board poses would not match. Use --fresh, or restore that board file.")
+            points = old["points"]
     print(f"{len(points)} captures so far")
 
     robot = SO101RodFollower(SO101FollowerConfig(port=PORT, id=ROBOT_ID))

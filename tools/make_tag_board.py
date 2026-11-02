@@ -10,12 +10,18 @@ Layout (A4 landscape, mm, reference tag frame = grid frame):
   +X to the right, +Y up the page, +Z out of the paper
 
 Print at 100 % ("actual size"), then check the 100 mm scale bar and the tags'
-40 mm with a ruler.
+40 mm with a ruler. If the print came out scaled, describe the board as
+printed instead: --measured-tag-mm sets the tags' black square, and
+--measured-bar-mm scales the layout (tag centers, circles). This rewrites only
+the JSON, which the calibration scripts read; the PDF stays as designed.
+(A4 landscape printed "fit to page" on US Letter comes out at 0.9407.)
 
     conda activate lerobot
     python -m tools.make_tag_board        # calibration/tag_board.pdf + .json
+    python -m tools.make_tag_board --measured-tag-mm 37 --measured-bar-mm 94
 """
 
+import argparse
 import json
 import os
 
@@ -66,7 +72,54 @@ def circles():
     return out
 
 
+def board_json(pts, tag_mm=None, bar_mm=None):
+    """The board as printed: design sizes, or the measured tag side and layout scale."""
+    tag_scale = 1.0 if tag_mm is None else tag_mm / TAG_MM
+    layout = 1.0 if bar_mm is None else bar_mm / 100.0
+    if tag_mm is not None and bar_mm is None:
+        layout = tag_scale
+    board = {
+        "frame": "reference tag: origin at its center, +X toward the aux tag, +Y up the page, +Z out of the paper",
+        "tag_family": "tag36h11",
+        "tag_size_m": TAG_MM * tag_scale / 1000,
+        "ref_id": TAG_IDS[0],
+        "aux_id": TAG_IDS[1],
+        "aux_in_ref_m": [AUX_X_MM * layout / 1000, 0.0, 0.0],
+        "spacing_m": SPACING_MM * layout / 1000,
+        "circle_diameter_m": CIRCLE_MM * layout / 1000,
+        "circles": [{"i": i, "j": j, "xyz_m": [x * layout / 1000, y * layout / 1000, 0.0]} for i, j, x, y in pts],
+    }
+    if tag_mm is not None or bar_mm is not None:
+        board["print"] = {
+            "note": "sizes above are as printed: tag_size_m from the measured tag, the layout scaled by the bar",
+            "design_tag_mm": TAG_MM, "measured_tag_mm": tag_mm,
+            "design_bar_mm": 100.0, "measured_bar_mm": bar_mm,
+            "tag_scale": tag_scale, "layout_scale": layout,
+        }
+    return board
+
+
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--measured-tag-mm", type=float, help="black square side as printed (JSON only)")
+    ap.add_argument("--measured-bar-mm", type=float, help="the 100 mm scale bar as printed (JSON only)")
+    args = ap.parse_args()
+    tag_mm, bar_mm = args.measured_tag_mm, args.measured_bar_mm
+    if tag_mm is not None or bar_mm is not None:
+        board = board_json(circles(), tag_mm, bar_mm)
+        pr = board["print"]
+        print(f"as printed: tag {board['tag_size_m'] * 1e3:.2f} mm (scale {pr['tag_scale']:.4f}), "
+              f"layout scale {pr['layout_scale']:.4f} -> tag centers {board['aux_in_ref_m'][0] * 1e3:.1f} mm apart, "
+              f"circle grid {board['spacing_m'] * 1e3:.1f} mm")
+        if abs(pr["tag_scale"] / pr["layout_scale"] - 1) > 0.005:
+            print(f"WARNING: tag scale and layout scale differ by {(pr['tag_scale'] / pr['layout_scale'] - 1) * 100:+.1f} %. "
+                  f"A printer scales uniformly, so one measurement is probably off; the tag-to-tag center "
+                  f"distance (longer, easier to measure) should read {AUX_X_MM * pr['layout_scale']:.1f} mm.")
+        with open(OUT + ".json", "w") as f:
+            json.dump(board, f, indent=2)
+        print(f"wrote {OUT}.json (PDF unchanged)")
+        return
+
     img = Image.new("L", (round(px(PAGE_MM[0])), round(px(PAGE_MM[1]))), 255)
     draw = ImageDraw.Draw(img)
     font = ImageFont.load_default(size=round(px(3.0)))
@@ -105,17 +158,7 @@ def main():
 
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     img.save(OUT + ".pdf", resolution=DPI)
-    board = {
-        "frame": "reference tag: origin at its center, +X toward the aux tag, +Y up the page, +Z out of the paper",
-        "tag_family": "tag36h11",
-        "tag_size_m": TAG_MM / 1000,
-        "ref_id": TAG_IDS[0],
-        "aux_id": TAG_IDS[1],
-        "aux_in_ref_m": [AUX_X_MM / 1000, 0.0, 0.0],
-        "spacing_m": SPACING_MM / 1000,
-        "circle_diameter_m": CIRCLE_MM / 1000,
-        "circles": [{"i": i, "j": j, "xyz_m": [x / 1000, y / 1000, 0.0]} for i, j, x, y in pts],
-    }
+    board = board_json(pts)
     with open(OUT + ".json", "w") as f:
         json.dump(board, f, indent=2)
     print(f"{len(pts)} circles; wrote {OUT}.pdf and {OUT}.json")
