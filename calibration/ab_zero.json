@@ -1,0 +1,21 @@
+{
+  "_note": "Zero pose of the redesigned wrist, recorded 2026-10-29 with torque off. B = wrist_roll (id 5), A = old gripper servo (id 6, now a revolute joint driving the straight rod). Zero: A = rod collinear with B's axis; B = A's axis parallel to wrist_flex's axis. actual = encoder position independent of Homing_Offset (Feetech: Present_Position = Actual - Homing_Offset, mod 4096). new_homing_offset = actual - 2047 makes Present_Position read 2047 (0 deg in lerobot DEGREES mode with a 0-4095 range) at this pose.",
+  "wrist_roll": {
+    "id": 5,
+    "present_position": 4064,
+    "homing_offset_at_record": 1705,
+    "actual": 1673,
+    "new_homing_offset": -374,
+    "limit_one_side": {"present_position": 3052, "actual": 661, "deg_from_zero": -89.0}
+  },
+  "gripper": {
+    "id": 6,
+    "present_position": 1482,
+    "homing_offset_at_record": -1725,
+    "actual": 3853,
+    "new_homing_offset": 1806,
+    "limit_one_side": {"present_position": 2467, "actual": 742, "deg_from_zero": 86.6},
+    "limit_other_side": {"present_position": 496, "actual": 2867, "deg_from_zero": -86.7},
+    "direction": "Measured with B ~ +7.6 deg: bending wrist_flex and A the same way by hand raised both readings (wrist_flex 2203 -> 2668, A 1433 -> 2199). So at B=0 A's positive rotation matches wrist_flex's; URDF A axis = gripper_link +y (with wrist_roll's 0.0487 rpy zero offset removed)."
+  }
+}

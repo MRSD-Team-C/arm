@@ -7,6 +7,7 @@ Only numpy is required.
 
     python -m so101.ik                       # run the self-test
     python -m so101.ik 0.20 0.0 0.15         # solve for a target position
+    python -m so101.ik --rod [x y z]         # the same on the 6-DOF rod arm
 
 Note on DOF: the arm has 5 revolute joints (shoulder_pan, shoulder_lift,
 elbow_flex, wrist_flex, wrist_roll), so it cannot reach an arbitrary 6-DOF
@@ -21,10 +22,18 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 
-URDF = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models", "so101_new_calib.urdf")
+MODELS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")
+URDF = os.path.join(MODELS, "so101_new_calib.urdf")
 
 BASE_LINK = "base_link"
 TIP_LINK = "gripper_frame_link"
+
+# Gripper replaced by servo A (joint rod_tilt) and a straight rod: 6 DOF.
+ROD_URDF = os.path.join(MODELS, "so101_rod.urdf")
+ROD_TIP_LINK = "rod_tip_link"
+# Rest pose for the rod chain's spare DOF: wrist_roll = -90 deg keeps servo A's
+# axis across wrist_flex's, away from the singularity at wrist_roll = rod_tilt = 0.
+ROD_Q_REST = np.radians([np.nan, np.nan, np.nan, np.nan, -90.0, np.nan])
 
 JOINT_NAMES = [
     "shoulder_pan",
@@ -234,20 +243,26 @@ def ik_approach(
     restarts=8,
     seed=0,
     pose_seed=True,
+    q_rest=None,
+    rest_gain=0.3,
 ):
     """IK for a tip position plus an approach direction: a 6D contact pose
     without the roll about the approach axis, which does not matter for contact.
 
     The position is the primary task and is met whenever it is reachable; tool
-    `axis` (tip frame; +Z points out between the jaws) is turned toward
-    `approach` (base frame) with the joint freedom left over, in the null space
-    of the position task. The 5-DOF arm can only aim the gripper within its
-    vertical plane through the target, so the axis gets as close as it allows.
+    `axis` (tip frame; +Z points out of the tip) is turned toward `approach`
+    (base frame) with the joint freedom left over, in the null space of the
+    position task. The 5-DOF gripper arm can only aim within its vertical plane
+    through the target, so the axis gets as close as it allows. The 6-DOF rod
+    arm has one DOF to spare: q_rest (rad, NaN = don't care, e.g. ROD_Q_REST)
+    pulls toward it in the null space of both tasks.
 
     q0 is tried first, then (pose_seed) a least-squares pose-IK solution; further
-    attempts (up to `restarts` total) use random seeds within the joint limits.
-    Among converged attempts the smallest angle wins. For small steps along a
-    path, pass q0 with restarts=1 and pose_seed=False to stay on the same branch.
+    attempts (up to `restarts` total) use random seeds within the joint limits,
+    and with q_rest each seed is tried again with its rest joints at rest.
+    Among converged attempts the smallest angle wins, and among those within
+    0.5 deg the one nearest q_rest. For small steps along a path, pass q0 with
+    restarts=1 and pose_seed=False to stay on the same branch.
 
     Returns (q, converged, position_error_m, angle_rad): converged means the
     position is within tol; angle_rad is what is left between axis and approach.
@@ -265,13 +280,26 @@ def ik_approach(
                          max_iters=100, restarts=2, seed=seed)[0])
     while len(starts) < max(1, restarts):
         starts.append(rng.uniform(chain.lower, chain.upper))
+    rest = None if q_rest is None else np.asarray(q_rest, dtype=float)
+    if rest is not None:
+        # Self-motion branches meet only at singularities, which the null-space
+        # pull cannot cross: also try every seed with its rest joints at rest.
+        starts += [np.where(np.isnan(rest), s, rest) for s in starts]
+
+    def rest_cost(q):
+        return 0.0 if rest is None else float(np.nansum(np.abs(q - rest)))
+
+    def key(res):
+        aimed = res[1] and res[3] < np.radians(0.5)
+        return (not res[1], not aimed, rest_cost(res[0]) if aimed else res[3])
 
     best = None
     for start in starts:
-        res = _ik_approach_single(chain, target, a, axis, start, damping, max_iters, tol, step_limit)
-        if best is None or (not res[1], res[3]) < (not best[1], best[3]):
+        res = _ik_approach_single(chain, target, a, axis, start, damping, max_iters, tol, step_limit,
+                                  q_rest=q_rest, rest_gain=rest_gain)
+        if best is None or key(res) < key(best):
             best = res
-        if best[1] and best[3] < np.radians(0.5):
+        if not key(best)[1] and rest_cost(best[0]) < np.radians(1.0):
             break
     return best
 
@@ -292,10 +320,11 @@ def _frame_with_axis(axis, a):
 
 
 def _ik_approach_single(chain, target, a, axis, q0, damping, max_iters, tol, step_limit,
-                        rot_gain=0.5, max_rot_step=0.3):
+                        rot_gain=0.5, max_rot_step=0.3, q_rest=None, rest_gain=0.3):
     q = np.clip(np.array(q0, dtype=float), chain.lower, chain.upper)
     eye = np.eye(chain.dof)
     lam2 = damping ** 2
+    rest = None if q_rest is None else np.asarray(q_rest, dtype=float)
     for _ in range(max_iters):
         T = chain.fk(q)
         e_pos = target - T[:3, 3]
@@ -322,6 +351,11 @@ def _ik_approach_single(chain, target, a, axis, q0, damping, max_iters, tol, ste
             J2N = J2 @ N
             dq2 = N @ (J2N.T @ np.linalg.solve(J2N @ J2N.T + lam2 * np.eye(3), e_rot - J2 @ dq1))
             dq = dq1 + dq2
+            if rest is not None:
+                # Null space of position + aim (rotation about the tool axis is free).
+                Jt = np.vstack([J1, (np.eye(3) - np.outer(z, z)) @ J2])
+                Nt = (eye - np.linalg.pinv(Jt, rcond=1e-4) @ Jt) * free
+                dq = dq + Nt @ np.nan_to_num(rest_gain * (rest - q))
             blocked = free & (((q <= chain.lower + 1e-9) & (dq < 0)) | ((q >= chain.upper - 1e-9) & (dq > 0)))
             if not blocked.any():
                 break
@@ -380,7 +414,7 @@ def _ik_single(
 # --------------------------------------------------------------------- main
 
 
-def _self_test(chain):
+def _self_test(chain, q_rest=None):
     """Pick random reachable poses via FK, then check IK recovers them."""
     rng = np.random.default_rng(0)
     failures = 0
@@ -399,7 +433,8 @@ def _self_test(chain):
     approach_failures, worst_angle = 0, 0.0
     for _ in range(20):
         T = chain.fk(rng.uniform(chain.lower * 0.8, chain.upper * 0.8))
-        q, ok, err, angle = ik_approach(chain, T[:3, 3], T[:3, 2], q0=np.zeros(chain.dof), restarts=6)
+        q, ok, err, angle = ik_approach(chain, T[:3, 3], T[:3, 2], q0=np.zeros(chain.dof), restarts=6,
+                                        q_rest=q_rest)
         worst_angle = max(worst_angle, np.degrees(angle))
         if not ok or angle > np.radians(5.0):
             approach_failures += 1
@@ -408,8 +443,11 @@ def _self_test(chain):
 
 
 def main(argv):
-    chain = Chain()
-    print("chain: %s -> %s" % (BASE_LINK, TIP_LINK))
+    rod = argv[:1] == ["--rod"]
+    argv = argv[1:] if rod else argv
+    tip = ROD_TIP_LINK if rod else TIP_LINK
+    chain = Chain(ROD_URDF, tip=tip) if rod else Chain()
+    print("chain: %s -> %s" % (BASE_LINK, tip))
     print("joints: %s" % ", ".join(chain.names))
     print("home pose: %s\n" % np.round(chain.fk(np.zeros(chain.dof))[:3, 3], 4))
 
@@ -424,10 +462,10 @@ def main(argv):
         return 0 if ok else 1
 
     if argv:
-        print("usage: python -m so101.ik [x y z]", file=sys.stderr)
+        print("usage: python -m so101.ik [--rod] [x y z]", file=sys.stderr)
         return 2
 
-    return 0 if _self_test(chain) else 1
+    return 0 if _self_test(chain, ROD_Q_REST if rod else None) else 1
 
 
 if __name__ == "__main__":
