@@ -246,16 +246,21 @@ class AprilTagDetector:
         self._detector = cv2.aruco.ArucoDetector(dictionary, params)
         self._obj = tag_object_corners(self.tag_size_m)
 
-    def detect(self, bgr, intr):
-        """TagPose for every visible tag, largest first. Drops a tag if pose fails."""
-        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
+    def detect(self, bgr, intr, roi=None):
+        """TagPose for every visible tag, largest first. Drops a tag if pose fails.
+        roi=(x0, y0, x1, y1): search only that part of the image. Its corner is moved
+        to a multiple of 4 so the quad decimation samples the same pixels as a full
+        search: the corners then match it (an odd offset moved them by ~1 px)."""
+        x0, y0 = (0, 0) if roi is None else (roi[0] // 4 * 4, roi[1] // 4 * 4)
+        img = bgr if roi is None else bgr[y0:roi[3], x0:roi[2]]
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
         corners, ids, _ = self._detector.detectMarkers(gray)
         if ids is None or len(ids) == 0:
             return []
         K = camera_matrix(intr)
         found = []
         for corner, tag_id in zip(corners, ids.flatten()):
-            px = np.asarray(corner, dtype=np.float64).reshape(4, 2)
+            px = np.asarray(corner, dtype=np.float64).reshape(4, 2) + (x0, y0)
             pose = estimate_pose(self._obj, distorted_to_pinhole(intr, px), K)
             if pose is None:
                 continue

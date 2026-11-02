@@ -554,6 +554,30 @@ class Perf:
         plan_s.clear()
 
 
+class TagRoi:
+    """Where to look for the tags next: around the last ones found, a tag side out on
+    every side (the same pixels, so the same corners, in a fraction of the frame); the
+    whole frame every `full_every` frames, and after a search that found none."""
+
+    def __init__(self, width, height, full_every=15, min_margin_px=60):
+        self.w, self.h, self.full_every, self.min_margin_px = width, height, full_every, min_margin_px
+        self.n, self.box = 0, None
+
+    def next(self):
+        self.n += 1
+        return None if self.box is None or self.n % self.full_every == 0 else self.box
+
+    def update(self, dets):
+        if not dets:
+            self.box = None
+            return
+        pts = np.vstack([d.corners for d in dets])
+        side = max(np.ptp(d.corners, axis=0).max() for d in dets)
+        m = max(self.min_margin_px, side)
+        (x0, y0), (x1, y1) = pts.min(axis=0) - m, pts.max(axis=0) + m
+        self.box = (max(0, int(x0)), max(0, int(y0)), min(self.w, int(x1) + 1), min(self.h, int(y1) + 1))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     g = p.add_argument_group("target")
@@ -612,6 +636,7 @@ def main():
     from real.tag_servo import PoseFilter
     from real.video_stream import MjpegServer, RawFrameServer
     from so101.apriltag_grid import AprilTagDetector, camera_matrix, project_points
+    import pyrealsense2 as rs
     from so101.camera_config import start_camera
     from so101.wall_collision import WallTracker, arm_skeleton, depth_to_points
 
@@ -642,9 +667,17 @@ def main():
     if home is not None:
         move_to_home(robot, home=home, step_deg=args.max_step_deg)
 
-    pipeline, align, intr, depth_scale = start_camera()
+    # No depth-to-color alignment (~12 ms a frame on the Jetson): the wall only needs a
+    # sparse point cloud, deprojected from the raw depth image and moved into the color
+    # camera's frame with the factory extrinsics.
+    pipeline, _, intr, depth_scale = start_camera()
+    depth_profile = pipeline.get_active_profile().get_stream(rs.stream.depth).as_video_stream_profile()
+    depth_intr = depth_profile.get_intrinsics()
+    ex = depth_profile.get_extrinsics_to(pipeline.get_active_profile().get_stream(rs.stream.color))
+    depth_R, depth_t = np.array(ex.rotation).reshape(3, 3), np.array(ex.translation)  # p_color = p @ R + t
     K = camera_matrix(intr)
     detector = AprilTagDetector(board["tag_size_m"])
+    tag_roi = TagRoi(intr.width, intr.height)
     corners = tag_corners(board)
     circle_pts = np.array([c["xyz_m"] for c in board["circles"]])
     tracker = WallTracker(calib.R, calib.t)
@@ -685,8 +718,6 @@ def main():
             perf.lap()
             frames = pipeline.wait_for_frames(5000)
             perf.lap("wait")
-            frames = align.process(frames)
-            perf.lap("align")
             color_frame, depth_frame = frames.get_color_frame(), frames.get_depth_frame()
             if not color_frame or not depth_frame:
                 continue
@@ -698,7 +729,8 @@ def main():
             h, w = color.shape[:2]
 
             # --- board
-            dets = detector.detect(color, intr)
+            dets = detector.detect(color, intr, roi=tag_roi.next())
+            tag_roi.update(dets)
             bp = board_pose(dets, corners, intr, K)
             perf.lap("tags")
             pose, frame, facing_away, circle_uv = None, None, False, None
@@ -793,7 +825,7 @@ def main():
             perf.lap("arm_read")
             anchor = frame.point(target.x) if (frame is not None and target is not None) else (
                 frame.t if frame is not None else None)
-            wall = tracker.update(depth_to_points(depth_m, intr),
+            wall = tracker.update(depth_to_points(depth_m, depth_intr, stride=5) @ depth_R + depth_t,
                                   calib.to_cam_metric(anchor) if anchor is not None else None,
                                   arm_skeleton(chain, q)[0])
             perf.lap("wall")
