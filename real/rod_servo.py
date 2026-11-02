@@ -1,0 +1,931 @@
+"""Visual servoing of the rod arm on the AprilTag board: hold the rod's flat
+face --contact-offset (5 mm) off a clicked point, perpendicular to the
+surface, and follow it while the board moves.
+
+Target: click a circle of the board (calibration/tag_board.json) or any other
+point of the board's plane. The board pose comes from all visible tags at their
+printed positions (as in real/calibrate_tag_robot.py), through
+calibration/tag_robot_calibration.json (camera->base, tag scale, joint zero
+offsets in software). The target is kept in board coordinates, so it moves
+with the board; the contact point and the approach direction come from the
+tags.
+
+Wall: the collision surface is the real wall, re-fit from the D435 depth every
+frame (so101.wall_collision.WallTracker): acquired through the board as soon as
+it is seen, then tracked, with the arm's own points masked out. Every path
+keeps the arm body --clearance from it, and the rod's face --tip-clearance.
+
+Sequence (one target, followed until released):
+  plan        contact pose (IK with wrist_roll pulled to -90 deg) and a wall-safe
+              transit, in a worker process: the video keeps going, the arm holds
+  transit     to --standoff out along the normal; replanned when the target moves
+              more than --replan-m / --replan-deg, or the wall into the path
+  contact     straight in along the normal to --contact-offset, then held there
+              while following the target: a move of more than --follow-m /
+              --follow-deg is followed along a straight line with the rod kept on
+              the normal; a jump of more than --jump-m / --jump-deg backs out along
+              the normal and replans. If the board is hidden here (the arm itself
+              may cover the tags) the approach finishes onto the last known point.
+  lost        board not seen: hold; after --home-after-s back out (if at the wall)
+              and go home. The target is kept for --keep-target-s; if the board
+              comes back in time tracking resumes.
+  unreachable no IK within --max-angle-deg of the normal, or no wall-safe path: the
+              target stays selected and is retried every --retry-s, or as soon as it
+              moves; the arm holds, and goes home after --home-after-s.
+  release, or another target: back out along the normal first.
+While holding, the wall coming into the arm's clearance makes it back away along
+the wall normal. Without a wall estimate the arm does not go to the target.
+
+At startup the arm steps to the saved home pose (real.save_home_pose, on the
+rod arm; straight in joint space, not wall-aware). There is no start limit
+check.
+
+Controls (video window):
+  click       follow the circle, or the board point, under the click
+  0 / r       release the target: back out, hold, home after --home-after-s
+  w           drop the wall estimate and re-acquire it
+  Esc         back out, step home, quit (SIGTERM does the same; the torque is
+              released on disconnect)
+
+Remote operation (--remote, real.ground_station), as real.visual_servo: start;
+stop (release + home now); release; reset wall; a click on the video picks the
+target under it. Teleop is refused for now (the leader's gripper -> rod_tilt
+mapping is not done). --mavlink, --video-out and --stream-port as in
+real.visual_servo.
+
+    conda activate lerobot
+    python -m real.rod_servo
+    python -m real.rod_servo --remote udp:5005 --video-out raw:5600 --display none
+    python -m real.rod_servo --self-test     # offline: simulated arm, board and wall
+"""
+
+import argparse
+import json
+import math
+import multiprocessing
+import os
+import signal
+import time
+from concurrent.futures import Future, ProcessPoolExecutor
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+
+from real.rod_common import BOARD_PATH, CALIB_PATH, PORT, Calibration, PlanError, plan_contact
+from so101.wall_collision import ArmCollisionModel, densify, plan_line, plan_to_joints
+
+WIN = "Rod servo"
+CLICK_PX = 40
+ESCAPE_M = 0.06            # back-off distance when the wall comes into the arm's clearance
+CONTACT_VIOLATION_M = 0.002  # at contact: back out when the wall comes this far into the clearance
+
+
+# ------------------------------------------------------------ targets
+
+
+@dataclass
+class Params:
+    contact_offset_m: float = 0.005
+    standoff_m: float = 0.05
+    clearance_m: float = 0.03
+    tip_clearance_m: float = 0.001
+    max_angle_deg: float = 5.0
+    replan_m: float = 0.01
+    replan_deg: float = 3.0
+    follow_m: float = 0.002
+    follow_deg: float = 1.0
+    jump_m: float = 0.03
+    jump_deg: float = 10.0
+    retry_s: float = 2.0
+    home_after_s: float = 3.0
+    step_rad: float = math.radians(1.0)
+    line_step_rad: float = math.radians(0.5)
+    max_lag_rad: float = math.radians(10.0)
+
+
+@dataclass(eq=False)
+class Target:
+    n: int              # shown on screen and on the ground station's button
+    x: np.ndarray       # board frame (as printed), m
+    label: str          # "(i,j)" for a circle, "board (x, y) mm" otherwise
+
+
+@dataclass
+class BoardFrame:
+    """Board pose in the base frame: x_base = t + k R x_board."""
+    R: np.ndarray
+    t: np.ndarray
+    k: float = 1.0
+
+    def point(self, x):
+        return self.t + self.k * (self.R @ np.asarray(x, dtype=float))
+
+    @property
+    def normal(self):
+        """Out of the printed face, toward the camera and the arm."""
+        return self.R[:, 2]
+
+
+def _angle_deg(a, b):
+    return math.degrees(math.acos(float(np.clip(np.dot(a, b), -1.0, 1.0))))
+
+
+# ------------------------------------------------------------ planning
+
+
+def plan_job(model, q, point, n, params):
+    """Contact plan, self-contained for the planner process: (plan, None) or (None, why)."""
+    try:
+        return plan_contact(model.chain, model, q, point, n, params.contact_offset_m, params.standoff_m,
+                            params.max_angle_deg), None
+    except PlanError as e:
+        return None, str(e)
+
+
+class InlinePlanner:
+    """Plans right away in this process (the self-test); main() uses a worker process."""
+
+    def submit(self, fn, *args):
+        future = Future()
+        future.set_result(fn(*args))
+        return future
+
+    def shutdown(self, **_):
+        pass
+
+
+class RodSequencer:
+    """Goes to the selected target and follows it; no hardware, so it can be tested offline.
+
+    tick(now, q, frame, wall, target) every frame, with the measured joints (model
+    angles), the board (BoardFrame, None while it is not seen), the wall (Wall,
+    None without an estimate) and the selected Target (None: released). Returns the
+    joint command (model angles); holding repeats the last one.
+
+    States: idle (home or holding), planning, transit, contact (the straight line
+    in, then following), backout, home.
+    """
+
+    def __init__(self, chain, params, q_home=None, planner=None, log=print):
+        self.chain, self.p, self.q_home = chain, params, q_home
+        self.planner = planner if planner is not None else InlinePlanner()
+        self.log = log
+        self.state = "idle"
+        self.path, self.i = None, 0
+        self.cmd = None
+        self.target = None          # being worked on (planning .. contact)
+        self.point = self.n = None  # surface point and normal of the current transit / contact
+        self.pending = None         # (future, target, point, n, model)
+        self.model = None           # ArmCollisionModel of the current wall
+        self.at_home = True
+        self.last_active = None
+        self.lost_since = None
+        self.failure = None         # (target, why, time, point): the last failed plan
+        self.after = "idle"         # where a back-out ends: "idle" or "home"
+        self.go_home = False
+        self.reached = False
+        self.angle_deg = None       # rod axis off the normal, planned
+        self._warned = set()
+
+    # --- helpers
+
+    def request_home(self):
+        self.go_home = True
+
+    def _warn_once(self, key, text):
+        if key not in self._warned:
+            self._warned.add(key)
+            self.log(text)
+
+    def _set_wall(self, wall):
+        if wall is None:
+            changed, self.model = self.model is not None, None
+            return changed
+        if self.model is not None and self.model.wall is wall:
+            return False
+        self.model = ArmCollisionModel(self.chain, wall, clearance=self.p.clearance_m,
+                                       tip_clearance=self.p.tip_clearance_m)
+        return True
+
+    def _start(self, state, waypoints, step):
+        self.state, self.path, self.i = state, densify(waypoints, step), 1
+
+    def _advance(self, q):
+        """Next command along the path (all joints together), waiting while the arm lags."""
+        if self.i < len(self.path) and np.max(np.abs(q - self.path[self.i - 1])) <= self.p.max_lag_rad:
+            self.i += 1
+        self.cmd = self.path[min(self.i, len(self.path)) - 1]
+        return self.cmd
+
+    @property
+    def _done(self):
+        return self.path is not None and self.i >= len(self.path)
+
+    def _may_try(self, now, target, frame, timed):
+        """Plan for target now? Not right after a failure on it, unless it moved (or, timed, --retry-s passed)."""
+        if self.failure is None or self.failure[0] is not target:
+            return True
+        _, _, t, point = self.failure
+        moved = np.linalg.norm(frame.point(target.x) - point) > self.p.replan_m
+        return moved or (timed and now - t >= self.p.retry_s)
+
+    def _request(self, now, q, target, frame):
+        point, n = frame.point(target.x), frame.normal
+        future = self.planner.submit(plan_job, self.model, q, point, n, self.p)
+        self.pending = (future, target, point, n, self.model)
+        self.state, self.path, self.target = "planning", None, target
+        return self._poll(now, q)
+
+    def _poll(self, now, q):
+        future, target, point, n, model = self.pending
+        if not future.done():
+            return self.cmd
+        self.pending, self.state, self.target = None, "idle", None
+        try:
+            plan, why = future.result()
+        except Exception as e:   # the planner process died: like a failed plan
+            plan, why = None, f"planner error: {e!r}"
+        if plan is not None and self.model is not model and (
+                self.model is None or not self.model.check_path([q] + plan["transit"])):
+            plan, why = None, "the wall moved while planning"
+        if plan is None:
+            self.failure = (target, why, now, point)
+            self.log(f"#{target.n} {target.label}: {why} -- holding; retrying every {self.p.retry_s:g} s "
+                     "or when it moves")
+            return self.cmd
+        self.failure = None
+        self.target, self.point, self.n, self.angle_deg = target, point, n, plan["angle_deg"]
+        self._start("transit", plan["transit"], self.p.step_rad)
+        self.at_home, self.last_active = False, now
+        self.log(f"#{target.n} {target.label}: {plan['kind']} transit, rod {plan['angle_deg']:.1f} deg off "
+                 f"the normal, standoff {plan['standoff_m'] * 100:.1f} cm")
+        return self._advance(q)
+
+    def _plan_home(self, q):
+        if self.q_home is None:
+            self._warn_once("nohome", "no home pose -- holding instead")
+            return False
+        plan = (plan_to_joints(self.chain, self.model, q, self.q_home) if self.model is not None
+                else dict(waypoints=[q, self.q_home], kind="direct (no wall)"))
+        if plan is None:
+            self.log("no wall-safe path home -- holding")
+            return False
+        self._start("home", plan["waypoints"], self.p.step_rad)
+        self.log("returning home")
+        return True
+
+    def _back_out(self, after, why):
+        """Straight out along the current normal, from the command, to about --standoff."""
+        q0, n = self.cmd, self.n
+        line = None
+        if n is not None:
+            tip = self.chain.fk(q0)[:3, 3]
+            out = max(0.01, self.p.standoff_m - self.p.contact_offset_m)
+            line = plan_line(self.chain, self.model, q0, tip + out * n, -n, min_length=0.005)
+        if line is not None:
+            wps = line["waypoints"]
+        elif self.path is not None and self.state == "contact":
+            wps = self.path[:min(self.i, len(self.path))][::-1]   # back the way the line came
+        else:
+            wps = [q0]
+        self.log(f"{why} -- backing out")
+        self._start("backout", wps, self.p.line_step_rad)
+        self.after = after
+
+    def describe(self):
+        if self.state == "idle":
+            text = "home" if self.at_home else "hold"
+        elif self.target is not None and self.state != "home":
+            text = f"{self.state} #{self.target.n}" + (" (at contact)" if self.state == "contact" and self.reached else "")
+        else:
+            text = self.state
+        if self.failure is not None:
+            text += f"  [#{self.failure[0].n}: {self.failure[1]}]"
+        return text
+
+    # --- control
+
+    def tick(self, now, q, frame, wall, target):
+        q = np.asarray(q, dtype=float)
+        if self.cmd is None:
+            self.cmd, self.last_active = q.copy(), now
+        wall_changed = self._set_wall(wall)
+        seen = frame is not None
+        if seen:
+            self.lost_since = None
+        elif self.lost_since is None:
+            self.lost_since = now
+        lost_long = not seen and now - self.lost_since > self.p.home_after_s
+        if self.failure is not None and self.failure[0] is not target:
+            self.failure = None
+        st = self.state
+
+        if st == "planning":
+            if self.go_home or target is not self.pending[1] or self.model is None:
+                self.pending, self.state, self.target = None, "idle", None   # the result is dropped
+                st = "idle"
+            else:
+                return self._poll(now, q)
+
+        if st == "transit":
+            if self.go_home or target is not self.target:
+                self.state, self.path, self.target = "idle", None, None
+                st = "idle"    # home, or plan to the new target from here
+            elif not seen or self.model is None:
+                if lost_long:
+                    self.log(f"#{self.target.n}: board lost -- going home, target kept")
+                    self.state, self.path, self.target, self.go_home = "idle", None, None, True
+                    st = "idle"
+                else:
+                    return self.cmd   # hold until it is back
+            else:
+                point, n = frame.point(target.x), frame.normal
+                unsafe = wall_changed and not self.model.check_path([q] + self.path[self.i:])
+                if (unsafe or np.linalg.norm(point - self.point) > self.p.replan_m
+                        or _angle_deg(n, self.n) > self.p.replan_deg):
+                    self.log(f"#{target.n}: " + ("wall moved into the path" if unsafe else "target moved")
+                             + " -- replanning")
+                    return self._request(now, q, target, frame)
+                cmd = self._advance(q)
+                self.last_active = now
+                if self._done:
+                    # Straight in onto the latest point, from the commanded pre-contact pose.
+                    line = plan_line(self.chain, self.model, self.path[-1], point + self.p.contact_offset_m * n, -n)
+                    if line is None:
+                        self.failure = (target, "no straight approach from here", now, point)
+                        self.log(f"#{target.n}: no straight approach from here -- holding, retrying")
+                        self.state, self.path, self.target = "idle", None, None
+                        return cmd
+                    self.point, self.n, self.angle_deg, self.reached = point, n, line["angle_deg"], False
+                    self._start("contact", line["waypoints"], self.p.line_step_rad)
+                return cmd
+
+        if st == "contact":
+            if self.go_home or target is not self.target:
+                self._back_out("home" if self.go_home else "idle",
+                               "going home" if self.go_home else "target released or changed")
+                self.go_home = False
+                return self._advance(q)
+            if lost_long:
+                self._back_out("home", f"#{target.n}: board lost")
+                return self._advance(q)
+            if seen and self.model is not None:
+                point, n = frame.point(target.x), frame.normal
+                dp, dn = np.linalg.norm(point - self.point), _angle_deg(n, self.n)
+                if dp > self.p.jump_m or dn > self.p.jump_deg:
+                    self._back_out("idle", f"#{target.n}: target jumped {dp * 1e3:.0f} mm / {dn:.0f} deg")
+                    return self._advance(q)
+                if self.model.violation(self.cmd) > CONTACT_VIOLATION_M:
+                    self._back_out("idle", f"#{target.n}: the wall came into the arm's clearance")
+                    return self._advance(q)
+                if dp > self.p.follow_m or dn > self.p.follow_deg:
+                    line = plan_line(self.chain, self.model, self.cmd, point + self.p.contact_offset_m * n, -n)
+                    if line is None:
+                        self._back_out("idle", f"#{target.n}: can't follow along the wall from here")
+                        return self._advance(q)
+                    self.point, self.n, self.angle_deg = point, n, line["angle_deg"]
+                    self._start("contact", line["waypoints"], self.p.line_step_rad)
+            # board hidden (maybe by the arm itself): finish onto the last known point
+            cmd = self._advance(q)
+            self.last_active = now
+            if self._done and not self.reached:
+                self.reached = True
+                self.log(f"#{target.n}: at contact, {self.p.contact_offset_m * 1e3:.0f} mm off the surface")
+            return cmd
+
+        if st == "backout":
+            cmd = self._advance(q)
+            if self._done:
+                self.state, self.path, self.target, self.point = "idle", None, None, None
+                self.go_home = self.go_home or self.after == "home"
+                self.last_active = now
+            return cmd
+
+        if st == "home":
+            if (target is not None and seen and self.model is not None and not self.go_home
+                    and self._may_try(now, target, frame, timed=False)):
+                self.state, self.path = "idle", None   # a new target: plan from here
+                st = "idle"
+            else:
+                self.go_home = False
+                cmd = self._advance(q)
+                if self._done:
+                    self.log("at home pose")
+                    self.state, self.path, self.at_home = "idle", None, True
+                return cmd
+
+        # idle: home, or holding
+        if self.go_home:
+            self.go_home = False
+            if not self.at_home and self._plan_home(q):
+                return self._advance(q)
+            return self.cmd
+        if target is not None and seen and self.model is not None and self._may_try(now, target, frame, timed=True):
+            return self._request(now, q, target, frame)
+        if self.model is not None and self.model.violation(q) > 0:
+            tip = self.chain.fk(q)[:3, 3]
+            line = plan_line(self.chain, self.model, q, tip + ESCAPE_M * self.model.wall.n, None, min_length=0.01)
+            if line is not None:
+                self.log("the wall came into the arm's clearance -- backing away")
+                self._start("backout", line["waypoints"], self.p.step_rad)
+                self.after = "idle"
+                return self._advance(q)
+            self._warn_once("escape", "WARNING: the arm is inside the wall clearance and can't back away")
+        if not self.at_home and now - self.last_active > self.p.home_after_s:
+            self.last_active = now   # retry after another --home-after-s if this fails
+            if self._plan_home(q):
+                return self._advance(q)
+        return self.cmd
+
+
+# ------------------------------------------------------------ main
+
+
+def pick_target(u, v, n, pose, board, circle_uv, intr):
+    """Target under pixel (u, v): the nearest circle within CLICK_PX, else the board-plane point. Or a message."""
+    import pyrealsense2 as rs
+
+    if pose is None:
+        return "board not visible"
+    if circle_uv is not None:
+        d = np.linalg.norm(circle_uv - [u, v], axis=1)
+        d[~np.isfinite(d)] = np.inf
+        k = int(np.argmin(d))
+        if d[k] < CLICK_PX:
+            c = board["circles"][k]
+            return Target(n, np.array(c["xyz_m"], dtype=float), f"({c['i']},{c['j']})")
+    R_n, t_n = pose
+    ray = np.array(rs.rs2_deproject_pixel_to_point(intr, [float(u), float(v)], 1.0))
+    denom = R_n[:, 2] @ ray
+    if abs(denom) < 1e-6:
+        return "click is along the board plane"
+    s = (R_n[:, 2] @ t_n) / denom
+    if s <= 0:
+        return "click is behind the camera"
+    x = R_n.T @ (s * ray - t_n)
+    x[2] = 0.0
+    return Target(n, x, f"board ({x[0] * 1e3:+.0f}, {x[1] * 1e3:+.0f}) mm")
+
+
+def draw_overlay(img, intr, calib, chain, q, dets, corners, pose, board, circle_uv, target, seq, wall,
+                 frame, facing_away, fps, local):
+    from so101.apriltag_grid import project_points
+
+    def text(s, y, color):
+        cv2.putText(img, s, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4, cv2.LINE_AA)
+        cv2.putText(img, s, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2, cv2.LINE_AA)
+
+    for d in dets:
+        cv2.polylines(img, [np.round(d.corners).astype(np.int32)], True,
+                      (0, 255, 0) if d.id in corners else (0, 140, 255), 2, cv2.LINE_AA)
+    if circle_uv is not None:
+        for p in circle_uv:
+            if np.all(np.isfinite(p)):
+                cv2.circle(img, tuple(np.round(p).astype(int)), 9, (255, 200, 0), 1, cv2.LINE_AA)
+    if target is not None and pose is not None:
+        R_n, t_n = pose
+        uv = project_points(intr, R_n @ target.x + t_n)[0]
+        if np.all(np.isfinite(uv)):
+            c = (0, 255, 0) if seq.state == "contact" and seq.reached else (255, 0, 255)
+            cv2.circle(img, tuple(np.round(uv).astype(int)), 16, c, 3, cv2.LINE_AA)
+            cv2.putText(img, f"#{target.n}", tuple(np.round(uv + [18, -18]).astype(int)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, c, 2, cv2.LINE_AA)
+    T = chain.fk(q)
+    uv = project_points(intr, calib.to_cam(np.array([T[:3, 3] - calib.L * T[:3, 2], T[:3, 3]])))
+    if np.all(np.isfinite(uv)):
+        a, b = np.round(uv).astype(int)
+        cv2.line(img, tuple(a), tuple(b), (0, 255, 0), 3, cv2.LINE_AA)
+        cv2.circle(img, tuple(b), 5, (0, 255, 0), -1, cv2.LINE_AA)
+    if not local:
+        return
+    lines = [(f"arm: {seq.describe()}", (255, 0, 255))]
+    if target is not None:
+        s = f"target #{target.n} {target.label}"
+        if frame is not None:
+            p = frame.point(target.x)
+            d = frame.R.T @ (T[:3, 3] - p)
+            s += (f"   model face: {d[2] * 1e3:+.1f} mm off the surface, {np.hypot(d[0], d[1]) * 1e3:.1f} mm "
+                  f"to the side, axis {_angle_deg(T[:3, 2], -frame.normal):.1f} deg")
+        lines.append((s, (255, 255, 255)))
+    if wall is None:
+        lines.append(("wall: none (acquired through the board)", (0, 140, 255)))
+    else:
+        s = f"wall: n {wall.n.round(2)}"
+        if frame is not None:
+            p = frame.point(target.x) if target is not None else frame.t
+            tilt = math.degrees(math.acos(min(1.0, abs(float(wall.n @ frame.normal)))))
+            s += f"   board vs depth wall: {wall.distance(p) * 1e3:+.1f} mm, {tilt:.1f} deg"
+        lines.append((s, (0, 255, 255)))
+    if facing_away:
+        lines.append(("the board faces away from the arm -- not used", (0, 0, 255)))
+    lines.append((f"tags {sorted(d.id for d in dets)}   {fps:4.1f} fps", (200, 200, 200)))
+    for n, (s, c) in enumerate(lines):
+        text(s, 25 + 24 * n, c)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    g = p.add_argument_group("target")
+    g.add_argument("--calib", default=CALIB_PATH)
+    g.add_argument("--smoothing", type=float, default=0.3, help="EMA weight on the new board pose (0-1)")
+    g.add_argument("--keep-target-s", type=float, default=10.0,
+                   help="keep the target this long after the board was last seen")
+    g = p.add_argument_group("contact")
+    g.add_argument("--contact-offset", type=float, default=0.005, help="rod face to surface at contact (m)")
+    g.add_argument("--standoff", type=float, default=0.05, help="pre-contact distance out along the normal (m)")
+    g.add_argument("--max-angle-deg", type=float, default=5.0, help="max rod axis off the normal at contact")
+    g.add_argument("--clearance", type=float, default=0.03, help="arm body to the wall (m)")
+    g.add_argument("--tip-clearance", type=float, default=0.001,
+                   help="rod face to the depth wall (m); below --contact-offset to allow for depth noise")
+    g.add_argument("--replan-m", type=float, default=0.01, help="replan the transit when the target moves more")
+    g.add_argument("--replan-deg", type=float, default=3.0)
+    g.add_argument("--follow-m", type=float, default=0.002, help="at contact: follow moves larger than this")
+    g.add_argument("--follow-deg", type=float, default=1.0)
+    g.add_argument("--jump-m", type=float, default=0.03, help="at contact: back out and replan on a bigger jump")
+    g.add_argument("--jump-deg", type=float, default=10.0)
+    g.add_argument("--retry-s", type=float, default=2.0, help="retry an unreachable target this often")
+    g.add_argument("--home-after-s", type=float, default=3.0, help="go home after this long with nothing to do")
+    g = p.add_argument_group("motion")
+    g.add_argument("--max-step-deg", type=float, default=1.0, help="per-tick joint change along a transit")
+    g.add_argument("--approach-step-deg", type=float, default=0.5, help="per-tick joint change on straight lines")
+    g.add_argument("--max-lag-deg", type=float, default=10.0, help="pause while a joint lags its command more")
+    g = p.add_argument_group("operation")
+    g.add_argument("--remote", metavar="SPEC", default=None, help="ground station link, e.g. udp:5005")
+    g.add_argument("--link-timeout-s", type=float, default=3.0)
+    g.add_argument("--stream-port", type=int, default=None, help="MJPEG video at http://<host>:PORT/stream.mjpg")
+    g.add_argument("--video-out", metavar="raw:PORT", default=None, help="raw BGRx frames for tools/hdmi_out.sh")
+    g.add_argument("--display", choices=("window", "none"),
+                   default="window" if os.environ.get("DISPLAY") else "none")
+    g.add_argument("--port", default=PORT, help="serial port of the arm's motor bus")
+    from real.mavlink_trigger import FC_PORT, add_trigger_args, trigger_from_args
+    g.add_argument("--mavlink", metavar="DEVICE", default=FC_PORT or None)
+    add_trigger_args(p)
+    p.add_argument("--self-test", action="store_true", help="offline test, no hardware")
+    args = p.parse_args()
+    if args.self_test:
+        raise SystemExit(0 if _self_test() else 1)
+    raw_port = None
+    if args.video_out:
+        kind, _, port = args.video_out.partition(":")
+        if kind != "raw" or not port.isdigit():
+            p.error(f"--video-out {args.video_out!r}: expected raw:PORT")
+        raw_port = int(port)
+
+    from real.collect_tag_calibration import board_pose, tag_corners
+    from real.home_pose import load_home, move_to_home
+    from real.remote_link import open_command_link
+    from real.rod_common import make_robot, start_robot
+    from real.rod_follower import action, motor, read_q
+    from real.tag_servo import PoseFilter
+    from real.video_stream import MjpegServer, RawFrameServer
+    from so101.apriltag_grid import AprilTagDetector, camera_matrix, project_points
+    from so101.camera_config import start_camera
+    from so101.wall_collision import WallTracker, arm_skeleton, depth_to_points
+
+    board = json.load(open(BOARD_PATH))
+    calib = Calibration(args.calib)
+    if abs(calib.tag_size_m - board["tag_size_m"]) > 1e-6:
+        raise SystemExit(f"{args.calib} was fit with {calib.tag_size_m * 1e3:.2f} mm tags, "
+                         f"{BOARD_PATH} says {board['tag_size_m'] * 1e3:.2f} mm")
+    chain, off, lo, hi = calib.chain()
+    names = chain.names
+    print(f"calibration: {calib.summary}")
+    home = load_home()
+    if home is not None and home.get("arm") != "rod":
+        print("WARNING: calibration/home_pose.json was saved on the old gripper arm -- not using it. "
+              "Pose the arm and run python -m real.save_home_pose. Without a home the arm holds instead.")
+        home = None
+    q_home = np.radians([home[f"{motor(j)}.pos"] for j in names]) + off if home else None
+
+    link = open_command_link(args.remote, args.link_timeout_s) if args.remote else None
+    streamer = MjpegServer(args.stream_port) if args.stream_port else None
+    raw_out = RawFrameServer(raw_port) if raw_port else None
+    trigger = trigger_from_args(args.mavlink, args) if args.mavlink else None
+
+    robot = make_robot(args.port, max(args.max_step_deg, args.approach_step_deg) + args.max_lag_deg,
+                       release_on_exit=True)
+    robot.bus.connect()
+    start_robot(robot)
+    if home is not None:
+        move_to_home(robot, home=home, step_deg=args.max_step_deg)
+
+    pipeline, align, intr, depth_scale = start_camera()
+    K = camera_matrix(intr)
+    detector = AprilTagDetector(board["tag_size_m"])
+    corners = tag_corners(board)
+    circle_pts = np.array([c["xyz_m"] for c in board["circles"]])
+    tracker = WallTracker(calib.R, calib.t)
+    pose_filter = PoseFilter(args.smoothing)
+
+    params = Params(contact_offset_m=args.contact_offset, standoff_m=args.standoff, clearance_m=args.clearance,
+                    tip_clearance_m=args.tip_clearance, max_angle_deg=args.max_angle_deg,
+                    replan_m=args.replan_m, replan_deg=args.replan_deg, follow_m=args.follow_m,
+                    follow_deg=args.follow_deg, jump_m=args.jump_m, jump_deg=args.jump_deg,
+                    retry_s=args.retry_s, home_after_s=args.home_after_s,
+                    step_rad=math.radians(args.max_step_deg), line_step_rad=math.radians(args.approach_step_deg),
+                    max_lag_rad=math.radians(args.max_lag_deg))
+    # Contact planning takes ~0.3-1 s here and several on the Jetson: in a worker
+    # process the video keeps going. Spawned (the camera and link threads run) and
+    # warmed up now, so the first click doesn't also wait for the imports.
+    planner = ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn"))
+    planner.submit(math.sqrt, 0.0).result()
+    seq = RodSequencer(chain, params, q_home, planner=planner)
+
+    started = link is None
+    rc_ok, rc_why = trigger is None, "no trigger"
+    stop = []
+    signal.signal(signal.SIGTERM, lambda *_: stop.append("SIGTERM"))
+    clicks = []
+    if args.display == "window":
+        cv2.namedWindow(WIN, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+        cv2.resizeWindow(WIN, intr.width, intr.height)
+        cv2.setMouseCallback(WIN, lambda ev, x, y, *_: clicks.append((x, y)) if ev == cv2.EVENT_LBUTTONDOWN else None)
+    print("At home. " + ("Waiting for start from the ground station." if link else "Click a point on the board."))
+
+    target, next_n, last_seen = None, 1, None
+    fps, t_prev, t_status = 0.0, time.time(), 0.0
+    link_was_ok = False
+    q = read_q(robot, names) + off
+    try:
+        while not stop:
+            frames = align.process(pipeline.wait_for_frames(5000))
+            color_frame, depth_frame = frames.get_color_frame(), frames.get_depth_frame()
+            if not color_frame or not depth_frame:
+                continue
+            color = np.asanyarray(color_frame.get_data()).copy()
+            depth_m = np.asanyarray(depth_frame.get_data()).astype(np.float32) * depth_scale
+            now = time.time()
+            fps = 0.9 * fps + 0.1 / max(now - t_prev, 1e-6)
+            t_prev = now
+            h, w = color.shape[:2]
+
+            # --- board
+            dets = detector.detect(color, intr)
+            bp = board_pose(dets, corners, intr, K)
+            pose, frame, facing_away, circle_uv = None, None, False, None
+            if bp is not None:
+                R_n, t_n = bp[0], bp[1]
+                pose = (R_n, t_n)
+                circle_uv = project_points(intr, circle_pts @ R_n.T + t_n)
+                f = pose_filter.update(calib.R @ R_n, calib.to_base(t_n))
+                frame = BoardFrame(f.R, f.t, calib.k)
+                if frame.normal @ (np.zeros(3) - frame.t) <= 0:
+                    facing_away, frame = True, None
+                else:
+                    last_seen = now
+            else:
+                pose_filter.reset()
+
+            # --- selection: clicks, the ground station, start / stop, the flight controller
+            def stop_arm(why):
+                nonlocal target, started
+                print(f"{why} -- releasing the target and returning home")
+                target = None
+                seq.request_home()
+                started = link is None
+
+            def pick(u, v):
+                nonlocal target, next_n
+                t = pick_target(u, v, next_n, pose, board, circle_uv, intr)
+                if isinstance(t, str):
+                    print(f"click: {t}")
+                    return t
+                target, next_n = t, next_n + 1
+                print(f"target #{t.n}: {t.label}")
+                return "ok"
+
+            allowed = started and rc_ok
+            for x, y in clicks:
+                if allowed:
+                    pick(x, y)
+                else:
+                    print("click ignored: " + ("not started" if rc_ok else "the flight controller says stop"))
+            clicks.clear()
+            cmds = link.poll() if link is not None else []
+            results = {}
+            for c in cmds:
+                if c.op == "start":
+                    if not rc_ok:
+                        results[c.seq] = "rc stop"
+                    else:
+                        if not started:
+                            print("remote: START -- click a point on the board")
+                        started = True
+                elif c.op in ("stop", "home"):
+                    stop_arm("remote: STOP")
+                elif c.op == "reset_wall":
+                    tracker.reset()
+                elif c.op == "release":
+                    if target is not None:
+                        print("remote: target released")
+                    target = None
+                elif c.op == "mode":
+                    if c.mode == "teleop":
+                        results[c.seq] = "teleop is disabled on the rod arm for now"
+                elif c.op == "grid":
+                    results[c.seq] = "no grid: the board's circles are fixed"
+                elif c.op in ("select_at", "select_id") and not allowed:
+                    results[c.seq] = "not started" if rc_ok else "rc stop"
+                elif c.op == "select_at":
+                    results[c.seq] = pick(c.u * w, c.v * h)
+                elif c.op == "select_id":
+                    results[c.seq] = "ok" if target is not None and c.id == target.n else "click the board instead"
+            link_ok = link is not None and link.link_ok(now)
+            if link_was_ok and not link_ok:
+                stop_arm(f"LINK LOST: no word from the ground station for {args.link_timeout_s:.0f} s")
+            link_was_ok = link_ok
+            if trigger is not None:
+                requested, rc_why = trigger.poll()
+                if requested != rc_ok:
+                    rc_ok = requested
+                    if not rc_ok:
+                        stop_arm(f"flight controller: STOP ({rc_why})")
+                    else:
+                        print(f"flight controller: start allowed ({rc_why})")
+            for c in cmds:
+                link.ack(c.seq, results.get(c.seq, "ok"))
+            if target is not None and (last_seen is None or now - last_seen > args.keep_target_s):
+                print(f"target #{target.n}: board not seen for {args.keep_target_s:.0f} s -- target dropped")
+                target = None
+
+            # --- arm, wall, sequencer
+            q = read_q(robot, names) + off
+            anchor = frame.point(target.x) if (frame is not None and target is not None) else (
+                frame.t if frame is not None else None)
+            wall = tracker.update(depth_to_points(depth_m, intr),
+                                  calib.to_cam_metric(anchor) if anchor is not None else None,
+                                  arm_skeleton(chain, q)[0])
+            q_cmd = seq.tick(now, q, frame if allowed else None, wall, target if allowed else None)
+            robot.send_action(action(names, q_cmd - off))
+
+            draw_overlay(color, intr, calib, chain, q, dets, corners, pose, board, circle_uv, target, seq, wall,
+                         frame, facing_away, fps, local=link is None)
+            if link is not None and (cmds or now - t_status >= 0.5):
+                t_status = now
+                link.send_status(dict(
+                    selected=target.n if target is not None else None,
+                    target_visible=frame is not None, visible=[target.n] if target is not None and frame else [],
+                    plan=seq.describe(), wall=wall is not None,
+                    started=started, rc="off" if trigger is None else "ok" if rc_ok else "stop",
+                    mode="auto", teleop=None, teleop_err=None))
+            if streamer is not None:
+                streamer.publish(color)
+            if raw_out is not None:
+                raw_out.publish(color)
+            if args.display == "window":
+                cv2.imshow(WIN, color)
+                key = cv2.waitKey(1) & 0xFF
+                if key == 27:
+                    stop.append("Esc")
+                elif key in (ord("0"), ord("r")):
+                    if target is not None:
+                        print(f"target #{target.n} released")
+                    target = None
+                elif key == ord("w"):
+                    print("dropping the wall estimate -- re-acquiring it through the board")
+                    tracker.reset()
+
+        # Esc / SIGTERM: back out of a contact first, then step home.
+        print(f"{stop[0]} -- backing out and returning home")
+        t_end = time.time() + 30.0
+        while seq.state in ("contact", "backout", "planning") and time.time() < t_end:
+            q = read_q(robot, names) + off
+            robot.send_action(action(names, seq.tick(time.time(), q, None, None, None) - off))
+            time.sleep(1.0 / 30)
+        if home is not None:
+            move_to_home(robot, home=home, step_deg=args.max_step_deg)
+    finally:
+        planner.shutdown(wait=False, cancel_futures=True)
+        pipeline.stop()
+        if args.display == "window":
+            cv2.destroyAllWindows()
+        if trigger is not None:
+            trigger.close()
+        robot.disconnect()
+        for out in (link, streamer, raw_out):
+            if out is not None:
+                out.close()
+
+
+# ------------------------------------------------------------ self-test
+
+
+def _self_test():
+    """Offline: a simulated arm (rate-limited) on the calibrated rod chain, a board
+    and its wall in front of it. Follows a target through slow moves, a jump, a
+    short and a long occlusion, a switch, an unreachable target (kept, retried),
+    and a release. Checks the wall clearance every tick and the contact pose."""
+    from so101.ik import axis_angle_to_matrix
+    from so101.wall_collision import Wall
+
+    calib = Calibration(CALIB_PATH)
+    chain, off, lo, hi = calib.chain()
+    q_home = np.clip(np.radians([-1.8, 1.8, 90.7, -93.8, -84.0, 4.2]) + off, chain.lower, chain.upper)
+    pts = json.load(open(os.path.join(os.path.dirname(BOARD_PATH), "tag_calibration_points.json")))["points"]
+    cap = pts[29]   # a board pose the arm reached during the calibration
+    R0 = calib.R @ np.array(cap["R_cam_board"])
+    t0 = calib.to_base(np.array(cap["t_cam_board"]))
+    board = json.load(open(BOARD_PATH))
+    circ = {(c["i"], c["j"]): np.array(c["xyz_m"]) for c in board["circles"]}
+    params = Params(home_after_s=1.0, retry_s=0.5)
+    logs = []
+    seq = RodSequencer(chain, params, q_home, log=lambda s: logs.append(f"{now:6.1f}  {s}"))
+    rng = np.random.default_rng(0)
+    state = {"t": t0.copy(), "R": R0.copy(), "visible": True}
+
+    def frame_now():
+        if not state["visible"]:
+            return None
+        return BoardFrame(state["R"], state["t"] + rng.normal(0, 0.0003, 3), calib.k)
+
+    def wall_now():   # the depth wall: the board plane, 1 mm noise
+        n = state["R"][:, 2]
+        return Wall(n, state["t"] + rng.normal(0, 0.001) * n)
+
+    q = q_home.copy()
+    now, dt = 0.0, 1 / 30
+    t1 = Target(1, circ[(3, 1)], "(3,1)")
+    t2 = Target(2, circ[(1, 1)], "(1,1)")
+    far = Target(3, np.array([0.9, 0.0, 0.0]), "far")
+    target = t1
+    events, worst_body, contact_err = [], -1.0, []
+    wall = wall_now()
+    script_t = {}
+
+    def at_contact():
+        return seq.state == "contact" and seq.reached and seq._done
+
+    phase = "go1"
+    for k in range(30 * 400):
+        now += dt
+        if k % 15 == 0:
+            wall = wall_now()   # the depth fit updates the wall now and then
+        # --- script
+        if phase == "go1" and at_contact():
+            phase, script_t["slow"] = "slow", now
+        elif phase == "slow":   # the board drifts 2 cm sideways over 4 s
+            state["t"] = state["t"] + state["R"][:, 0] * 0.02 * dt / 4
+            if now - script_t["slow"] > 4 and at_contact():
+                phase = "jump"
+                state["t"] = state["t"] + state["R"][:, 1] * 0.04
+                events.append("jumped")
+        elif phase == "jump" and at_contact():
+            phase, script_t["hide"] = "hide_short", now
+            state["visible"] = False
+        elif phase == "hide_short" and now - script_t["hide"] > 0.5:
+            state["visible"] = True
+            if at_contact():
+                phase, script_t["hide"], script_t["hide_log"] = "hide_long", now, len(logs)
+                state["visible"] = False
+        elif phase == "hide_long" and now - script_t["hide"] > 3.0:
+            state["visible"] = True
+            if any("returning home" in s for s in logs[script_t["hide_log"]:]):
+                events.append("homed while lost")
+            phase = "resume"
+        elif phase == "resume" and at_contact():
+            events.append("resumed")
+            phase, target = "switch", t2
+        elif phase == "switch" and at_contact() and seq.target is t2:
+            events.append("switched")
+            phase, target, script_t["far"] = "far", far, now
+        elif phase == "far" and now - script_t["far"] > 3.0:
+            fails = sum("#3 far" in s and "holding" in s for s in logs)
+            events.append(f"far kept, {fails} tries")
+            phase, target = "back1", t1
+        elif phase == "back1" and at_contact() and seq.target is t1:
+            phase, target, script_t["rel"] = "release", None, now
+        elif phase == "release" and seq.at_home and seq.state == "idle":
+            events.append("released and home")
+            break
+        # --- step: the camera sees the board as the script left it
+        fr = frame_now()
+        cmd = seq.tick(now, q, fr, wall, target)
+        q = q + np.clip(cmd - q, -np.radians(3), np.radians(3))
+        if seq.model is not None:
+            pts_, req = seq.model.points(q)
+            body = req > params.tip_clearance_m + 1e-9
+            worst_body = max(worst_body, float(np.max(req[body] - seq.model.wall.distance(pts_[body]))))
+        if at_contact() and fr is not None and np.max(np.abs(q - cmd)) < 1e-6:
+            T = chain.fk(q)
+            goal = BoardFrame(state["R"], state["t"], calib.k).point(target.x) + params.contact_offset_m * state["R"][:, 2]
+            contact_err.append((np.linalg.norm(T[:3, 3] - goal), _angle_deg(T[:3, 2], -state["R"][:, 2])))
+
+    for s in logs:
+        print("  " + s)
+    ce = np.array(contact_err) if contact_err else np.zeros((1, 2))
+    print(f"events: {events}")
+    print(f"contact samples {len(contact_err)}: face error median {np.median(ce[:, 0]) * 1e3:.1f} mm, "
+          f"max {ce[:, 0].max() * 1e3:.1f} mm; axis max {ce[:, 1].max():.1f} deg; "
+          f"worst body clearance violation {worst_body * 1e3:+.1f} mm; ended {seq.describe()} at {now:.0f} s")
+    ok = (events[:1] == ["jumped"] and "homed while lost" in events and "resumed" in events
+          and "switched" in events and any(e.startswith("far kept") and not e.endswith(" 0 tries") for e in events)
+          and "released and home" in events and worst_body <= 1e-4 and len(contact_err) > 50
+          and np.median(ce[:, 0]) < 0.003 and ce[:, 1].max() < params.max_angle_deg + 1
+          and any("target jumped" in s for s in logs) and any("going home" in s or "board lost" in s for s in logs))
+    print("rod servo self-test:", "ok" if ok else "FAILED")
+    return ok
+
+
+if __name__ == "__main__":
+    main()
