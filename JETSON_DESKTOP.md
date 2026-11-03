@@ -1,5 +1,13 @@
 # Jetson desktop on a virtual screen (AnyDesk without taking the Herelink video)
 
+> ⚠️ **Not working yet (tested 2026-11-02).** With the config below Xorg loads
+> the dummy driver, but at startup it still opens the DRM devices through
+> systemd-logind (`/var/log/Xorg.0.log`: "got fd for /dev/dri/card0 ... falling
+> back to .../13800000.display/drm/card1"). `nvdrmvideosink` then fails with
+> `not-negotiated`, even on a test pattern, so `hdmi_out.sh` shows nothing. Until
+> this is solved: **stop gdm (`sudo systemctl stop gdm`) whenever the arm's video
+> must reach the ground station**, or use **Revert** below.
+
 The Jetson's DisplayPort (DP-1) feeds the Herelink air unit's HDMI 1, and the
 ground station shows whatever comes out of it. `tools/hdmi_out.sh` puts the arm's
 video there through DRM. But AnyDesk needs an X desktop: when gdm runs with the
