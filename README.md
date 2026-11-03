@@ -397,7 +397,7 @@ docker logs -f arm-servo                   # optional; a "perf:" line every 5 s
 
 The video used to go out of the Jetson's DisplayPort into the air unit's HDMI 1
 (`--video-out raw:5600` + `tools/hdmi_out.sh`, still available). That needs the
-display to itself: gdm, and so AnyDesk, had to be stopped (`JETSON_DESKTOP.md`).
+display to itself: gdm, and so AnyDesk, had to be stopped.
 
 `servo` runs `real.rod_servo`: click a point of the tag board in the ground
 station and the rod holds 5 mm off it. With the leader arm on the laptop
