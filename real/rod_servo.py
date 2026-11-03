@@ -30,8 +30,10 @@ Sequence (one target, followed until released):
               and go home. The target is kept for --keep-target-s; if the board
               comes back in time tracking resumes.
   unreachable no IK within --max-angle-deg of the normal, or no wall-safe path: the
-              target stays selected and is retried every --retry-s, or as soon as it
-              moves; the arm holds, and goes home after --home-after-s.
+              arm holds and the target is retried every --retry-s, or as soon as it
+              moves -- up to --max-tries failed plans before it is reached. Then it
+              is released (home after --home-after-s) and the ground station shows
+              "CAN'T PLAN" with the reason for ALERT_S; picking it again starts over.
   release, or another target: back out along the normal first.
 While holding, the wall coming into the arm's clearance makes it back away along
 the wall normal. Without a wall estimate the arm does not go to the target.
@@ -88,6 +90,7 @@ from so101.wall_collision import ArmCollisionModel, densify, plan_line, plan_to_
 WIN = "Rod servo"
 CLICK_PX = 40
 ESCAPE_M = 0.06            # back-off distance when the wall comes into the arm's clearance
+ALERT_S = 10.0             # how long the ground station shows "can't plan to ..." after a target is given up
 CONTACT_VIOLATION_M = 0.002  # at contact: back out when the wall comes this far into the clearance
 # Teleop: B = leader wrist roll + this. B's zero moved when its Homing_Offset was
 # rewritten (1705 -> -374, degree midpoint 2047.5 -> 2047), so the leader's wrist and
@@ -112,6 +115,7 @@ class Params:
     jump_m: float = 0.03
     jump_deg: float = 10.0
     retry_s: float = 2.0
+    max_tries: int = 3
     home_after_s: float = 3.0
     step_rad: float = math.radians(1.0)
     line_step_rad: float = math.radians(0.5)
@@ -211,6 +215,8 @@ class RodSequencer:
         self.last_active = None
         self.lost_since = None
         self.failure = None         # (target, why, time, point): the last failed plan
+        self.tries, self.tries_target = 0, None  # failed plans for tries_target since picked or last reached
+        self.gave_up = None         # (target, why): no more tries after max_tries failures
         self.after = "idle"         # where a back-out ends: "idle" or "home"
         self.go_home = False
         self.reached = False
@@ -232,6 +238,7 @@ class RodSequencer:
         self.point = self.n = None
         self.cmd = np.array(q_cmd, dtype=float)
         self.at_home, self.go_home, self.reached, self.failure = False, False, False, None
+        self.tries, self.tries_target, self.gave_up = 0, None, None
         self.last_active = now
 
     def _warn_once(self, key, text):
@@ -263,8 +270,23 @@ class RodSequencer:
     def _done(self):
         return self.path is not None and self.i >= len(self.path)
 
+    def _fail(self, now, target, why, point):
+        """A failed plan for target: hold, and try again later -- up to max_tries times before
+        it is reached, then give up on it (gave_up; the caller releases it)."""
+        self.failure = (target, why, now, point)
+        self.tries += 1
+        if self.tries >= self.p.max_tries:
+            self.gave_up = (target, why)
+            self.log(f"#{target.n} {target.label}: {why} -- no plan after {self.tries} tries, giving up")
+        else:
+            self.log(f"#{target.n} {target.label}: {why} -- holding; try {self.tries} of {self.p.max_tries}, "
+                     f"again in {self.p.retry_s:g} s or when it moves")
+
     def _may_try(self, now, target, frame, timed):
-        """Plan for target now? Not right after a failure on it, unless it moved (or, timed, --retry-s passed)."""
+        """Plan for target now? Not once given up on, nor right after a failure on it unless it
+        moved (or, timed, --retry-s passed)."""
+        if self.gave_up is not None and self.gave_up[0] is target:
+            return False
         if self.failure is None or self.failure[0] is not target:
             return True
         _, _, t, point = self.failure
@@ -292,9 +314,7 @@ class RodSequencer:
                 self.model is None or not self.model.check_path([q] + plan["transit"])):
             plan, why = None, "the wall moved while planning"
         if plan is None:
-            self.failure = (target, why, now, point)
-            self.log(f"#{target.n} {target.label}: {why} -- holding; retrying every {self.p.retry_s:g} s "
-                     "or when it moves")
+            self._fail(now, target, why, point)
             return self.cmd
         self.failure = None
         self.target, self.point, self.n, self.angle_deg = target, point, n, plan["angle_deg"]
@@ -361,6 +381,10 @@ class RodSequencer:
         lost_long = not seen and now - self.lost_since > self.p.home_after_s
         if self.failure is not None and self.failure[0] is not target:
             self.failure = None
+        if target is not self.tries_target:   # picked (or released): count its failures from 0
+            self.tries, self.tries_target = 0, target
+            if self.gave_up is not None and self.gave_up[0] is not target:
+                self.gave_up = None
         st = self.state
 
         if st == "planning":
@@ -395,8 +419,7 @@ class RodSequencer:
                     # Straight in onto the latest point, from the commanded pre-contact pose.
                     line = plan_line(self.chain, self.model, self.path[-1], point + self.p.contact_offset_m * n, -n)
                     if line is None:
-                        self.failure = (target, "no straight approach from here", now, point)
-                        self.log(f"#{target.n}: no straight approach from here -- holding, retrying")
+                        self._fail(now, target, "no straight approach from here", point)
                         self.state, self.path, self.target = "idle", None, None
                         return cmd
                     self.point, self.n, self.angle_deg, self.reached = point, n, line["angle_deg"], False
@@ -432,7 +455,7 @@ class RodSequencer:
             cmd = self._advance(q)
             self.last_active = now
             if self._done and not self.reached:
-                self.reached = True
+                self.reached, self.tries = True, 0
                 self.log(f"#{target.n}: at contact, {self.p.contact_offset_m * 1e3:.0f} mm off the surface")
             return cmd
 
@@ -638,6 +661,9 @@ def main():
     g.add_argument("--jump-m", type=float, default=0.03, help="at contact: back out and replan on a bigger jump")
     g.add_argument("--jump-deg", type=float, default=10.0)
     g.add_argument("--retry-s", type=float, default=2.0, help="retry an unreachable target this often")
+    g.add_argument("--max-tries", type=int, default=3,
+                   help="give up on a target (release it, tell the ground station) after this many failed "
+                        "plans before it is reached")
     g.add_argument("--home-after-s", type=float, default=3.0, help="go home after this long with nothing to do")
     g = p.add_argument_group("motion")
     g.add_argument("--max-step-deg", type=float, default=1.0, help="per-tick joint change along a transit")
@@ -751,7 +777,7 @@ def main():
                     tip_clearance_m=args.tip_clearance, max_angle_deg=args.max_angle_deg,
                     replan_m=args.replan_m, replan_deg=args.replan_deg, follow_m=args.follow_m,
                     follow_deg=args.follow_deg, jump_m=args.jump_m, jump_deg=args.jump_deg,
-                    retry_s=args.retry_s, home_after_s=args.home_after_s,
+                    retry_s=args.retry_s, max_tries=args.max_tries, home_after_s=args.home_after_s,
                     step_rad=math.radians(args.max_step_deg), line_step_rad=math.radians(args.approach_step_deg),
                     max_lag_rad=math.radians(args.max_lag_deg))
     # Contact planning takes ~0.3-1 s here and several on the Jetson: in a worker
@@ -778,6 +804,7 @@ def main():
     print("At home. " + ("Waiting for start from the ground station." if link else "Click a point on the board."))
 
     target, next_n, last_seen = None, 1, None
+    alert = None   # (text, time): the last target given up on, for the ground station
     fps, t_prev, t_status = 0.0, time.time(), 0.0
     link_was_ok = False
     q = read_q(robot, names) + off
@@ -826,12 +853,12 @@ def main():
                 mode = "auto"
 
             def pick(u, v):
-                nonlocal target, next_n
+                nonlocal target, next_n, alert
                 t = pick_target(u, v, next_n, pose, board, circle_uv, intr)
                 if isinstance(t, str):
                     print(f"click: {t}")
                     return t
-                target, next_n = t, next_n + 1
+                target, next_n, alert = t, next_n + 1, None
                 print(f"target #{t.n}: {t.label}")
                 return "ok"
 
@@ -930,6 +957,11 @@ def main():
                     seq.take_over(q_cmd, now)
             if q_cmd is None:  # also while teleop waits for the back-out of a contact (target released)
                 q_cmd = seq.tick(now, q, frame if allowed else None, wall, target if allowed else None)
+            if seq.gave_up is not None and target is seq.gave_up[0]:
+                alert = (f"#{target.n} {target.label}: {seq.gave_up[1]} -- "
+                         f"gave up after {args.max_tries} tries, pick another point", now)
+                print(f"target released, can't plan to {alert[0]}")
+                target = None   # the arm holds, then goes home after --home-after-s
             perf.lap("seq")
             robot.send_action(action(names, q_cmd - off))
             perf.lap("arm_write")
@@ -945,7 +977,8 @@ def main():
                     started=started, rc="off" if trigger is None else "ok" if rc_ok else "stop",
                     mode=mode, teleop=(teleop.state if teleop_engaged else "backing out first")
                     if mode == "teleop" else None,
-                    teleop_err=round(teleop.err) if mode == "teleop" and teleop_engaged else None))
+                    teleop_err=round(teleop.err) if mode == "teleop" and teleop_engaged else None,
+                    alert=alert[0] if alert is not None and now - alert[1] < ALERT_S else None))
             if streamer is not None:
                 streamer.publish(color)
             if raw_out is not None:
@@ -1070,9 +1103,14 @@ def _self_test():
         elif phase == "switch" and at_contact() and seq.target is t2:
             events.append("switched")
             phase, target, script_t["far"] = "far", far, now
-        elif phase == "far" and now - script_t["far"] > 3.0:
-            fails = sum("#3 far" in s and "holding" in s for s in logs)
-            events.append(f"far kept, {fails} tries")
+        elif phase == "far" and (seq.gave_up is not None or now - script_t["far"] > 10.0):
+            fails = sum("#3 far" in s and ("holding" in s or "giving up" in s) for s in logs)
+            events.append(f"far: {fails} tries" + (", gave up" if seq.gave_up and seq.gave_up[0] is far else ""))
+            script_t["far_logs"] = len(logs)
+            phase, target, script_t["far_end"] = "far_after", far, now   # still selected: no more tries
+        elif phase == "far_after" and now - script_t["far_end"] > 3.0:
+            more = sum("#3 far" in s for s in logs[script_t["far_logs"]:])
+            events.append(f"far: {more} tries after giving up")
             phase, target = "back1", t1
         elif phase == "back1" and at_contact() and seq.target is t1:
             phase, target, script_t["rel"] = "release", None, now
@@ -1100,7 +1138,8 @@ def _self_test():
           f"max {ce[:, 0].max() * 1e3:.1f} mm; axis max {ce[:, 1].max():.1f} deg; "
           f"worst body clearance violation {worst_body * 1e3:+.1f} mm; ended {seq.describe()} at {now:.0f} s")
     ok = (events[:1] == ["jumped"] and "homed while lost" in events and "resumed" in events
-          and "switched" in events and any(e.startswith("far kept") and not e.endswith(" 0 tries") for e in events)
+          and "switched" in events and f"far: {params.max_tries} tries, gave up" in events
+          and "far: 0 tries after giving up" in events
           and "released and home" in events and worst_body <= 1e-4 and len(contact_err) > 50
           and np.median(ce[:, 0]) < 0.003 and ce[:, 1].max() < params.max_angle_deg + 1
           and any("target jumped" in s for s in logs) and any("going home" in s or "board lost" in s for s in logs))

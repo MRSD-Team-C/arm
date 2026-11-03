@@ -125,6 +125,16 @@ class LatestFrameReader:
         self._thread.join(timeout=2 * self.timeout_ms / 1000)
 
 
+def _alert_banner(img, alert):
+    """The robot's alert across the top of the video, one line per " -- " part, white on red."""
+    s = img.shape[1] / UI_W
+    lines = ["CAN'T PLAN  " + alert.split(" -- ")[0]] + alert.split(" -- ")[1:]
+    cv2.rectangle(img, (0, 0), (img.shape[1], round((14 + 30 * len(lines)) * s)), (59, 59, 208), -1)
+    for i, line in enumerate(lines):
+        cv2.putText(img, line, (round(14 * s), round((34 + 30 * i) * s)), cv2.FONT_HERSHEY_SIMPLEX, 0.75 * s,
+                    (255, 255, 255), max(1, round(2 * s)), cv2.LINE_AA)
+
+
 def _text(img, s, org, color, scale=0.55, thick=1):
     cv2.putText(img, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), thick + 3, cv2.LINE_AA)
     cv2.putText(img, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color, thick, cv2.LINE_AA)
@@ -282,6 +292,10 @@ def main():
                           (0, 0, 255), 0.8)
             if ui["click"] is not None and now - ui["click"][2] < 1.0:
                 cv2.drawMarker(frame, ui["click"][:2], (255, 0, 255), cv2.MARKER_CROSS, 30, 2)
+            # --- the robot gave up on a target (rod_servo --max-tries): a banner over the video
+            alert = status.get("alert") if status else None
+            if alert and link.status_time is not None and now - link.status_time < LINK_STALE_S:
+                _alert_banner(frame, alert)
 
             # --- buttons, enabled from the robot's latest status
             k = frame.shape[1] / UI_W

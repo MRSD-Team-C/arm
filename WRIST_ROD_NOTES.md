@@ -142,7 +142,7 @@ User's choices: AprilTag board targets, collision wall from depth, continuous fo
   - planning in a spawned worker process, then transit (replans on > 1 cm / 3° target motion, or when the wall enters the path);
   - a straight line in to 5 mm, then contact following: a move of > 2 mm / 1° is followed by a straight line from the command; a jump of > 3 cm / 10° backs out along the normal and replans. If the board is hidden near contact the approach finishes onto the last known point.
   - Lost: hold, then after 3 s back out and go home; the target is kept 10 s and resumes if the board returns.
-  - Unreachable: kept selected and retried every 2 s or when it moves (never skipped); the arm holds and goes home after 3 s.
+  - Unreachable: retried every 2 s or when it moves while the arm holds; after `--max-tries` (3) failed plans before reaching it, the target is released (home after 3 s) and the ground station shows a red "CAN'T PLAN" banner with the reason for 10 s (status field `alert`; 2026-11-02, was: retried forever, which kept the planner and the wall fit busy and caused a ~4-core CPU peak). Picking it again starts a new count.
   - Release or switch: back out first. While holding, the wall entering the clearance makes the arm back away 6 cm along the wall normal.
 - Startup: `move_to_home` (straight joint space, not wall-aware, as the old VS). Esc / SIGTERM: back out, step home, release torque.
 - Remote: start / stop / release / reset_wall / select_at as before; grid commands are refused with a reason; status fields compatible with ground_station. Teleop: see to-do 3.
