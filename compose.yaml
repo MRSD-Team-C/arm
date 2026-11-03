@@ -4,7 +4,8 @@
 # station's port 5600 (1280x720, 2.5 Mbit/s), and MJPEG on
 # http://<jetson>:8080/stream.mjpg as a fallback (encoded only while watched). The
 # Jetson's display is not used, so its desktop and AnyDesk don't matter. A perf
-# line in the log every 5 s. The arm and
+# line in the log every 5 s, and every plan in logs/plans-<time>.jsonl on the host
+# (rod_servo --plan-log; replay with tools/bench_plan.py run --from). The arm and
 # camera are pinned by serial in real/rod_common.py and so101/camera_config.py.
 # RC emergency stop: set ARM_MAVLINK_URL to the arm's own MAVLink endpoint (never
 # the VIO FTDI cable) before starting. The old gripper-arm scripts (visual_servo,
@@ -35,7 +36,8 @@ services:
       - /dev:/dev
       - /run/udev:/run/udev:ro
       - ./calibration:/app/calibration  # per-arm calibration and home pose
+      - ./logs:/app/logs                # plan logs (--plan-log)
       # LeRobot's motor calibration, where every script looks for it by default
       - ./calibration/lerobot:/root/.cache/huggingface/lerobot/calibration/robots/so_follower
     command: [python, -m, real.rod_servo, --remote, "udp:5005", --h264-port, "5600", --stream-port, "8080",
-              --display, none]
+              --display, none, --plan-log, logs]

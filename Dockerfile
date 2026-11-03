@@ -38,4 +38,4 @@ ENV PYTHONUNBUFFERED=1
 # slower and much hungrier on the Jetson: 34 ms on 4.7 cores vs 13.5 ms on one.
 # rod_servo's other work is small matrices; the planner is its own process.
 ENV OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
-CMD ["python", "-m", "real.rod_servo", "--remote", "udp:5005", "--h264-port", "5600", "--stream-port", "8080", "--display", "none"]
+CMD ["python", "-m", "real.rod_servo", "--remote", "udp:5005", "--h264-port", "5600", "--stream-port", "8080", "--display", "none", "--plan-log", "logs"]

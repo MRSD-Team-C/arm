@@ -6,17 +6,21 @@
   plan_contact    wall-safe path to a perpendicular contact pose: IK with the rod's
                   spare DOF pulled to ROD_Q_REST, straight approach along the normal,
                   transit around the wall (so101.wall_collision)
+  count_work      calls of the planner's building blocks (FK, IK, wall checks) while
+                  planning: its work, the same on any machine
   make_robot / start_robot
                   the rod follower with the visual-servo motor setup
 """
 
 import json
 import os
+from contextlib import contextmanager
 
 import numpy as np
 
+import so101.ik as ik_mod
 from so101.ik import Chain, ROD_Q_REST, ROD_TIP_LINK, ROD_URDF, ik_approach
-from so101.wall_collision import plan_line, plan_to_joints
+from so101.wall_collision import ArmCollisionModel, plan_line, plan_to_joints
 
 CALIB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "calibration")
 CALIB_PATH = os.path.join(CALIB_DIR, "tag_robot_calibration.json")
@@ -37,8 +41,9 @@ class Calibration:
     are metric already (the fit's depth check agrees with k): base = R c + t.
     """
 
-    def __init__(self, path=CALIB_PATH):
-        c = json.load(open(path))
+    def __init__(self, path=CALIB_PATH, data=None):
+        """From the file at path, or from its parsed content (data), e.g. as a plan log keeps it."""
+        c = data if data is not None else json.load(open(path))
         self.R, self.t, self.k = np.array(c["R"]), np.array(c["t"]), float(c["tag_scale_k"])
         self.tag_size_m = float(c["tag_size_m"])
         kin = c["kinematics"]
@@ -109,6 +114,33 @@ def plan_contact(chain, model, q_start, point, n, offset, standoff, max_angle_de
     return dict(prefix=list(prefix), transit=transit["waypoints"], line=line["waypoints"], q_contact=q_c,
                 q_pre=line["q_goal"], angle_deg=float(np.degrees(ang)), kind=transit["kind"],
                 standoff_m=offset + line["length_m"])
+
+
+COUNTED = {   # name: (owner, attribute) of what count_work counts
+    "fk": (Chain, "fk"),
+    "jacobian": (Chain, "jacobian"),
+    "ik_solve": (ik_mod, "_ik_single"),
+    "ik_approach_solve": (ik_mod, "_ik_approach_single"),
+    "wall_check": (ArmCollisionModel, "violation"),
+}
+
+
+@contextmanager
+def count_work():
+    """Count the COUNTED calls in this process while inside: yields {name: calls}.
+    Not thread-safe; the wrappers cost a few percent of the planning time."""
+    counts = dict.fromkeys(COUNTED, 0)
+    saved = {key: getattr(owner, attr) for key, (owner, attr) in COUNTED.items()}
+    for key, (owner, attr) in COUNTED.items():
+        def wrapped(*a, _fn=saved[key], _key=key, **kw):
+            counts[_key] += 1
+            return _fn(*a, **kw)
+        setattr(owner, attr, wrapped)
+    try:
+        yield counts
+    finally:
+        for key, (owner, attr) in COUNTED.items():
+            setattr(owner, attr, saved[key])
 
 
 def make_robot(port=PORT, max_relative_deg=None, release_on_exit=False):

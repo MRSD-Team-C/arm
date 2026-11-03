@@ -46,8 +46,15 @@ Controls (video window):
   click       follow the circle, or the board point, under the click
   0 / r       release the target: back out, hold, home after --home-after-s
   w           drop the wall estimate and re-acquire it
-  Esc         back out, step home, quit (SIGTERM does the same; the torque is
-              released on disconnect)
+  Esc         back out, step home, quit (SIGTERM, SIGINT and SIGHUP do the same;
+              the torque is released on disconnect)
+
+Failures: an error in the loop (the camera gone, the motor bus, a bug) is
+handled like Esc. A contact plan still running after --plan-timeout-s fails
+like any other (its worker is restarted). Where the way home itself fails, the
+torque stays on: the arm holds. A crash or a hang of this process is
+real.arm_guard's: run under it, this sends it a heartbeat every tick, and it
+brings the arm home when they stop.
 
 Remote operation (--remote, real.ground_station), as real.visual_servo: start;
 stop (release + home now); release; reset wall; a click on the video picks the
@@ -68,10 +75,15 @@ AUTO hands back: hold, home after --home-after-s unless a point is clicked (or
 back away first if the wall is in the clearance). STOP, the link or the leader
 frames dropping for --link-timeout-s, or the RC switch: home now.
 
+Plan log (--plan-log DIR, PlanLog): a JSON line per plan -- time, CPU time, result,
+and for contact plans their inputs, which tools/bench_plan.py run --from replays
+offline (on the desktop, after a code change).
+
     conda activate lerobot
     python -m real.rod_servo
     python -m real.rod_servo --remote udp:5005 --video-out raw:5600 --display none
     python -m real.rod_servo --self-test     # offline: simulated arm, board and wall
+    python -m real.arm_guard -- <the same arguments>   # home after a crash or a hang too
 """
 
 import argparse
@@ -82,18 +94,21 @@ import os
 import signal
 import time
 from concurrent.futures import Future, ProcessPoolExecutor
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import asdict, dataclass
 
 import cv2
 import numpy as np
 
-from real.rod_common import BOARD_PATH, CALIB_PATH, PORT, Calibration, PlanError, plan_contact
+from real.rod_common import BOARD_PATH, CALIB_PATH, PORT, Calibration, PlanError, count_work, plan_contact
 from so101.wall_collision import ArmCollisionModel, densify, plan_line, plan_to_joints
 
 WIN = "Rod servo"
 CLICK_PX = 40
 ESCAPE_M = 0.06            # back-off distance when the wall comes into the arm's clearance
 ALERT_S = 10.0             # how long the ground station shows "can't plan to ..." after a target is given up
+STARTUP_BEAT_S = 90.0      # real.arm_guard: startup (home, camera, planner) may take this long without a heartbeat
+SHUTDOWN_BEAT_S = 90.0     # and the way home at the end (30 s of back-out at most, then the steps home)
 CONTACT_VIOLATION_M = 0.002  # at contact: back out when the wall comes this far into the clearance
 # Teleop: B = leader wrist roll + this. The leader's roll reads 0 with its trigger's
 # axis parallel to wrist_flex's and both rising the same way (Homing_Offset 200,
@@ -170,13 +185,18 @@ def _angle_deg(a, b):
 # ------------------------------------------------------------ planning
 
 
-def plan_job(model, q, point, n, params):
-    """Contact plan, self-contained for the planner process: (plan, None) or (None, why)."""
-    try:
-        return plan_contact(model.chain, model, q, point, n, params.contact_offset_m, params.standoff_m,
-                            params.max_angle_deg), None
-    except PlanError as e:
-        return None, str(e)
+def plan_job(model, q, point, n, params, count=False):
+    """Contact plan, self-contained for the planner process: (plan, None, stats) or
+    (None, why, stats). stats: plan_s and cpu_s (this thread's CPU time) of the plan
+    itself, and with count its work (rod_common.count_work), else None."""
+    t, c = time.perf_counter(), time.thread_time()
+    with count_work() if count else nullcontext() as counts:
+        try:
+            plan, why = plan_contact(model.chain, model, q, point, n, params.contact_offset_m, params.standoff_m,
+                                     params.max_angle_deg), None
+        except PlanError as e:
+            plan, why = None, str(e)
+    return plan, why, dict(plan_s=time.perf_counter() - t, cpu_s=time.thread_time() - c, counts=counts)
 
 
 def leader_to_rod(q_leader, lo_deg, hi_deg, tilt_range_deg, roll_offset_deg=ROLL_OFFSET_DEG, roll=None):
@@ -220,10 +240,12 @@ class RodSequencer:
     in, then following), backout, home.
     """
 
-    def __init__(self, chain, params, q_home=None, planner=None, log=print):
+    def __init__(self, chain, params, q_home=None, planner=None, log=print, plan_log=None, count_work=False):
         self.chain, self.p, self.q_home = chain, params, q_home
         self.planner = planner if planner is not None else InlinePlanner()
         self.log = log
+        self.plan_log = plan_log    # called with a dict per finished plan (PlanLog), or None
+        self.count_work = count_work  # contact plans also count their work, for the plan log
         self.state = "idle"
         self.path, self.i = None, 0
         self.cmd = None
@@ -276,6 +298,16 @@ class RodSequencer:
                                        tip_clearance=self.p.tip_clearance_m)
         return True
 
+    def _inline(self, kind, fn, *args, **kw):
+        """fn(*args, **kw), a plan in this process (it holds up the loop), timed for the plan log."""
+        if self.plan_log is None:
+            return fn(*args, **kw)
+        t, c = time.perf_counter(), time.thread_time()
+        out = fn(*args, **kw)
+        self.plan_log(dict(kind=kind, ok=out is not None, plan_s=time.perf_counter() - t,
+                           cpu_s=time.thread_time() - c))
+        return out
+
     def _start(self, state, waypoints, step):
         self.state, self.path, self.i = state, densify(waypoints, step), 1
 
@@ -315,24 +347,32 @@ class RodSequencer:
 
     def _request(self, now, q, target, frame):
         point, n = frame.point(target.x), frame.normal
-        future = self.planner.submit(plan_job, self.model, q, point, n, self.p)
-        self.pending, self._t_plan = (future, target, point, n, self.model), now
+        future = self.planner.submit(plan_job, self.model, q, point, n, self.p, self.count_work)
+        self.pending, self._t_plan = (future, target, point, n, self.model, q.copy()), now
         self.state, self.path, self.target = "planning", None, target
         return self._poll(now, q)
 
     def _poll(self, now, q):
-        future, target, point, n, model = self.pending
+        future, target, point, n, model, q_start = self.pending
         if not future.done():
             return self.cmd
         self.plan_s.append(now - self._t_plan)
         self.pending, self.state, self.target = None, "idle", None
         try:
-            plan, why = future.result()
+            plan, why, stats = future.result()
         except Exception as e:   # the planner process died: like a failed plan
-            plan, why = None, f"planner error: {e!r}"
+            plan, why, stats = None, f"planner error: {e!r}", {}
         if plan is not None and self.model is not model and (
                 self.model is None or not self.model.check_path([q] + plan["transit"])):
             plan, why = None, "the wall moved while planning"
+        if self.plan_log is not None:
+            # With the inputs, so tools/bench_plan.py can replay it.
+            self.plan_log(dict(kind="contact", ok=plan is not None,
+                               result=plan["kind"] if plan is not None else why, target=target.label,
+                               n=target.n, latency_s=now - self._t_plan, **stats,
+                               angle_deg=plan["angle_deg"] if plan is not None else None,
+                               q_start=q_start.tolist(), point=point.tolist(), normal=n.tolist(),
+                               wall_n=model.wall.n.tolist(), wall_p0=model.wall.p0.tolist()))
         if plan is None:
             self._fail(now, target, why, point)
             return self.cmd
@@ -348,7 +388,7 @@ class RodSequencer:
         if self.q_home is None:
             self._warn_once("nohome", "no home pose -- holding instead")
             return False
-        plan = (plan_to_joints(self.chain, self.model, q, self.q_home) if self.model is not None
+        plan = (self._inline("home", plan_to_joints, self.chain, self.model, q, self.q_home) if self.model is not None
                 else dict(waypoints=[q, self.q_home], kind="direct (no wall)"))
         if plan is None:
             self.log("no wall-safe path home -- holding")
@@ -364,7 +404,7 @@ class RodSequencer:
         if n is not None:
             tip = self.chain.fk(q0)[:3, 3]
             out = max(0.01, self.p.standoff_m - self.p.contact_offset_m)
-            line = plan_line(self.chain, self.model, q0, tip + out * n, -n, min_length=0.005)
+            line = self._inline("backout", plan_line, self.chain, self.model, q0, tip + out * n, -n, min_length=0.005)
         if line is not None:
             wps = line["waypoints"]
         elif self.path is not None and self.state == "contact":
@@ -437,7 +477,8 @@ class RodSequencer:
                 self.last_active = now
                 if self._done:
                     # Straight in onto the latest point, from the commanded pre-contact pose.
-                    line = plan_line(self.chain, self.model, self.path[-1], point + self.p.contact_offset_m * n, -n)
+                    line = self._inline("approach", plan_line, self.chain, self.model, self.path[-1],
+                                        point + self.p.contact_offset_m * n, -n)
                     if line is None:
                         self._fail(now, target, "no straight approach from here", point)
                         self.state, self.path, self.target = "idle", None, None
@@ -465,7 +506,8 @@ class RodSequencer:
                     self._back_out("idle", f"#{target.n}: the wall came into the arm's clearance")
                     return self._advance(q)
                 if dp > self.p.follow_m or dn > self.p.follow_deg:
-                    line = plan_line(self.chain, self.model, self.cmd, point + self.p.contact_offset_m * n, -n)
+                    line = self._inline("follow", plan_line, self.chain, self.model, self.cmd,
+                                        point + self.p.contact_offset_m * n, -n)
                     if line is None:
                         self._back_out("idle", f"#{target.n}: can't follow along the wall from here")
                         return self._advance(q)
@@ -510,7 +552,8 @@ class RodSequencer:
             return self._request(now, q, target, frame)
         if self.model is not None and self.model.violation(q) > 0:
             tip = self.chain.fk(q)[:3, 3]
-            line = plan_line(self.chain, self.model, q, tip + ESCAPE_M * self.model.wall.n, None, min_length=0.01)
+            line = self._inline("escape", plan_line, self.chain, self.model, q, tip + ESCAPE_M * self.model.wall.n,
+                                None, min_length=0.01)
             if line is not None:
                 self.log("the wall came into the arm's clearance -- backing away")
                 self._start("backout", line["waypoints"], self.p.step_rad)
@@ -636,6 +679,29 @@ class Perf:
         plan_s.clear()
 
 
+class PlanLog:
+    """--plan-log: <dir>/plans-<time>.jsonl, a JSON line per finished plan (RodSequencer's
+    plan_log), after a header line with the whole calibration and the parameters.
+
+    contact (the worker process): result, latency_s (request to result, as the loop sees
+    it), plan_s and cpu_s (the plan itself, in the worker: cpu_s < plan_s means it waited
+    for the CPU), counts (--plan-log-counts), and its inputs: q_start (model angles,
+    rad), point, normal, wall_n, wall_p0 -- tools/bench_plan.py run --from replays it.
+    home, backout, approach, follow, escape (in the loop): ok, plan_s, cpu_s."""
+
+    def __init__(self, directory, header):
+        os.makedirs(directory, exist_ok=True)
+        self.path = os.path.join(directory, time.strftime("plans-%Y%m%d-%H%M%S.jsonl"))
+        self.f = open(self.path, "a", buffering=1)   # line-buffered: a crash keeps what was logged
+        self({"kind": "start", **header})
+
+    def __call__(self, rec):
+        self.f.write(json.dumps({"t": round(time.time(), 3), **rec}) + "\n")
+
+    def close(self):
+        self.f.close()
+
+
 class TagRoi:
     """Where to look for the tags next: around the last ones found, a tag side out on
     every side (the same pixels, so the same corners, in a fraction of the frame); the
@@ -681,6 +747,8 @@ def main():
     g.add_argument("--jump-m", type=float, default=0.03, help="at contact: back out and replan on a bigger jump")
     g.add_argument("--jump-deg", type=float, default=10.0)
     g.add_argument("--retry-s", type=float, default=2.0, help="retry an unreachable target this often")
+    g.add_argument("--plan-timeout-s", type=float, default=30.0,
+                   help="a contact plan still running after this long fails (its worker is restarted)")
     g.add_argument("--max-tries", type=int, default=3,
                    help="give up on a target (release it, tell the ground station) after this many failed "
                         "plans before it is reached")
@@ -717,8 +785,14 @@ def main():
     g.add_argument("--display", choices=("window", "none"),
                    default="window" if os.environ.get("DISPLAY") else "none")
     g.add_argument("--port", default=PORT, help="serial port of the arm's motor bus")
+    g.add_argument("--guard-port", type=int, default=None,
+                   help="heartbeat to real.arm_guard on this localhost UDP port (the guard sets it)")
     g.add_argument("--perf-s", type=float, default=5.0,
                    help="print the loop rate, ms per stage and plan times this often (0: never)")
+    g.add_argument("--plan-log", metavar="DIR", default=None,
+                   help="log every plan (time, CPU, result, inputs) to DIR/plans-<time>.jsonl")
+    g.add_argument("--plan-log-counts", action="store_true",
+                   help="contact plans also count their FK / IK / wall-check calls (a few %% slower)")
     from real.mavlink_trigger import FC_PORT, add_trigger_args, trigger_from_args
     g.add_argument("--mavlink", metavar="DEVICE", default=FC_PORT or None)
     add_trigger_args(p)
@@ -735,6 +809,9 @@ def main():
 
     from real.collect_tag_calibration import board_pose, tag_corners
     from real.home_pose import load_home, move_to_home
+    import traceback
+
+    from real.arm_guard import Heartbeat
     from real.remote_link import open_command_link
     from real.teleop import TeleopFollower
     from real.rod_common import make_robot, start_robot
@@ -769,11 +846,18 @@ def main():
             if args.h264_port else None)
     trigger = trigger_from_args(args.mavlink, args) if args.mavlink else None
 
+    # Torque released on disconnect only once the arm is home (set at the end): after an
+    # error on the way it holds, for real.arm_guard to bring it home.
     robot = make_robot(args.port, max(args.max_step_deg, args.approach_step_deg, args.teleop_step_deg)
                        + args.max_lag_deg,
-                       release_on_exit=True)
+                       release_on_exit=False)
     robot.bus.connect()
     start_robot(robot)
+    beat = Heartbeat(args.guard_port)   # from here on real.arm_guard takes over if this process dies
+    beat.send("startup", deadline_s=STARTUP_BEAT_S, cfg=dict(
+        calib=args.calib, port=args.port, max_step_deg=args.max_step_deg, approach_step_deg=args.approach_step_deg,
+        max_lag_deg=args.max_lag_deg, standoff_m=args.standoff, contact_offset_m=args.contact_offset,
+        clearance_m=args.clearance, tip_clearance_m=args.tip_clearance))
     if home is not None:
         move_to_home(robot, home=home, step_deg=args.max_step_deg)
 
@@ -803,9 +887,21 @@ def main():
     # Contact planning takes ~0.3-1 s here and several on the Jetson: in a worker
     # process the video keeps going. Spawned (the camera and link threads run) and
     # warmed up now, so the first click doesn't also wait for the imports.
-    planner = ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn"))
-    planner.submit(math.sqrt, 0.0).result()
-    seq = RodSequencer(chain, params, q_home, planner=planner)
+    def start_planner(warm=True):
+        pool = ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn"))
+        if warm:
+            pool.submit(math.sqrt, 0.0).result()
+        return pool
+
+    planner = start_planner()
+    plan_log = None
+    if args.plan_log:
+        # The whole calibration, so a replay plans on this chain after a recalibration too.
+        plan_log = PlanLog(args.plan_log, dict(calib_file=args.calib, calib=json.load(open(args.calib)),
+                                               params=asdict(params), counts=args.plan_log_counts,
+                                               q_home=None if q_home is None else q_home.tolist()))
+        print(f"plan log: {plan_log.path}")
+    seq = RodSequencer(chain, params, q_home, planner=planner, plan_log=plan_log, count_work=args.plan_log_counts)
 
     started = link is None
     rc_ok, rc_why = trigger is None, "no trigger"
@@ -816,7 +912,8 @@ def main():
     teleop = TeleopFollower(t_lower, t_upper, args.teleop_step_deg, args.max_step_deg, args.max_lag_deg,
                             gripper=False)
     stop = []
-    signal.signal(signal.SIGTERM, lambda *_: stop.append("SIGTERM"))
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):   # Ctrl-C, a closed terminal too: home
+        signal.signal(sig, lambda s, _: stop.append(signal.Signals(s).name))
     clicks = []
     if args.display == "window":
         cv2.namedWindow(WIN, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
@@ -984,9 +1081,18 @@ def main():
                          f"gave up after {args.max_tries} tries, pick another point", now)
                 print(f"target released, can't plan to {alert[0]}")
                 target = None   # the arm holds, then goes home after --home-after-s
+            if seq.state == "planning" and now - seq._t_plan > args.plan_timeout_s:
+                # A hung plan: kill the worker, so the plan fails (BrokenProcessPool) like any other.
+                print(f"planner: no result in {args.plan_timeout_s:.0f} s -- restarting it")
+                for proc in list(planner._processes.values()):
+                    proc.terminate()
+                planner.shutdown(wait=False, cancel_futures=True)
+                planner = seq.planner = start_planner(warm=False)
             perf.lap("seq")
             robot.send_action(action(names, q_cmd - off))
             perf.lap("arm_write")
+            beat.send(seq.state, n=None if seq.n is None else seq.n.tolist(),
+                      wall=None if wall is None else [wall.n.tolist(), wall.p0.tolist()])
 
             draw_overlay(color, intr, calib, chain, q, dets, corners, pose, board, circle_uv, target, seq, wall,
                          frame, facing_away, fps, local=link is None)
@@ -1021,27 +1127,36 @@ def main():
                 elif key == ord("w"):
                     print("dropping the wall estimate -- re-acquiring it through the board")
                     tracker.reset()
-
-        # Esc / SIGTERM: back out of a contact first, then step home.
-        print(f"{stop[0]} -- backing out and returning home")
-        t_end = time.time() + 30.0
-        while seq.state in ("contact", "backout", "planning") and time.time() < t_end:
-            q = read_q(robot, names) + off
-            robot.send_action(action(names, seq.tick(time.time(), q, None, None, None) - off))
-            time.sleep(1.0 / 30)
-        if home is not None:
-            move_to_home(robot, home=home, step_deg=args.max_step_deg)
+    except Exception as e:   # the camera gone, the motor bus, a bug: still back out and go home
+        traceback.print_exc()
+        stop.append(f"ERROR {e!r}")
     finally:
-        planner.shutdown(wait=False, cancel_futures=True)
-        pipeline.stop()
-        if args.display == "window":
-            cv2.destroyAllWindows()
-        if trigger is not None:
-            trigger.close()
-        robot.disconnect()
-        for out in (link, streamer, raw_out, h264):
-            if out is not None:
-                out.close()
+        try:
+            # Esc / a signal / an error: back out of a contact first, then step home.
+            print(f"{stop[0] if stop else 'exit'} -- backing out and returning home")
+            beat.send("shutdown", deadline_s=SHUTDOWN_BEAT_S)
+            t_end = time.time() + 30.0
+            while seq.state in ("contact", "backout", "planning") and time.time() < t_end:
+                q = read_q(robot, names) + off
+                robot.send_action(action(names, seq.tick(time.time(), q, None, None, None) - off))
+                time.sleep(1.0 / 30)
+            if home is not None:
+                move_to_home(robot, home=home, step_deg=args.max_step_deg)
+            robot.config.disable_torque_on_disconnect = True
+            beat.send("done")
+        finally:
+            planner.shutdown(wait=False, cancel_futures=True)
+            if plan_log is not None:
+                plan_log.close()
+            pipeline.stop()
+            if args.display == "window":
+                cv2.destroyAllWindows()
+            if trigger is not None:
+                trigger.close()
+            robot.disconnect()
+            for out in (link, streamer, raw_out, h264):
+                if out is not None:
+                    out.close()
 
 
 # ------------------------------------------------------------ self-test
@@ -1066,7 +1181,9 @@ def _self_test():
     circ = {(c["i"], c["j"]): np.array(c["xyz_m"]) for c in board["circles"]}
     params = Params(home_after_s=1.0, retry_s=0.5)
     logs = []
-    seq = RodSequencer(chain, params, q_home, log=lambda s: logs.append(f"{now:6.1f}  {s}"))
+    plans = []
+    seq = RodSequencer(chain, params, q_home, log=lambda s: logs.append(f"{now:6.1f}  {s}"),
+                       plan_log=lambda rec: plans.append(json.loads(json.dumps(rec))), count_work=True)
     rng = np.random.default_rng(0)
     state = {"t": t0.copy(), "R": R0.copy(), "visible": True}
 
@@ -1165,6 +1282,12 @@ def _self_test():
           and "released and home" in events and worst_body <= 1e-4 and len(contact_err) > 50
           and np.median(ce[:, 0]) < 0.003 and ce[:, 1].max() < params.max_angle_deg + 1
           and any("target jumped" in s for s in logs) and any("going home" in s or "board lost" in s for s in logs))
+    contact = [r for r in plans if r["kind"] == "contact"]
+    kinds = sorted({r["kind"] for r in plans})
+    print(f"plan log: {len(plans)} plans ({', '.join(kinds)}), {len(contact)} contact, "
+          f"{sum(r['ok'] for r in contact)} ok, {sum(r['plan_s'] for r in contact):.1f} s planning")
+    ok = (ok and len(contact) >= params.max_tries + 3 and all(r["counts"]["fk"] > 0 for r in contact)
+          and {"approach", "backout", "follow"} <= set(kinds))
     ok = _teleop_self_test(chain, off, lo, hi, q_home) and ok
     print("rod servo self-test:", "ok" if ok else "FAILED")
     return ok
