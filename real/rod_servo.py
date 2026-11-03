@@ -658,6 +658,15 @@ def main():
     g.add_argument("--stream-fps", type=float, default=15.0,
                    help="MJPEG frames per second at most. 640 px, quality 60, 15 fps is ~3 Mbit/s; over "
                         "Herelink's IP link (~17 Mbit/s measured) 960 px, 70, 26 fps took 11 Mbit/s and ~0.6 core")
+    g.add_argument("--h264-port", type=int, default=None,
+                   help="H.264 video over UDP to this port of the ground station (the --remote link's "
+                        "peer; real.ground_station --video udp://0.0.0.0:PORT); needs ffmpeg")
+    g.add_argument("--h264-host", default=None, help="send the H.264 video here instead of the ground station")
+    g.add_argument("--h264-width", type=int, default=1280, help="H.264 frame width (px; height to scale)")
+    g.add_argument("--h264-fps", type=float, default=30.0,
+                   help="H.264 frames per second at most. The receiver is ~2 frames behind (83 ms at 30 "
+                        "fps, 154 at 15 on a laptop loopback)")
+    g.add_argument("--h264-kbps", type=int, default=2500, help="H.264 bit rate (Herelink's IP link: ~17 Mbit/s)")
     g.add_argument("--video-out", metavar="raw:PORT", default=None, help="raw BGRx frames for tools/hdmi_out.sh")
     g.add_argument("--display", choices=("window", "none"),
                    default="window" if os.environ.get("DISPLAY") else "none")
@@ -685,7 +694,7 @@ def main():
     from real.rod_common import make_robot, start_robot
     from real.rod_follower import action, motor, read_q
     from real.tag_servo import PoseFilter
-    from real.video_stream import MjpegServer, RawFrameServer
+    from real.video_stream import H264UdpStreamer, MjpegServer, RawFrameServer
     from so101.apriltag_grid import AprilTagDetector, camera_matrix, project_points
     import pyrealsense2 as rs
     from so101.camera_config import start_camera
@@ -710,6 +719,8 @@ def main():
     streamer = (MjpegServer(args.stream_port, quality=args.stream_quality, max_width=args.stream_width,
                             max_fps=args.stream_fps) if args.stream_port else None)
     raw_out = RawFrameServer(raw_port) if raw_port else None
+    h264 = (H264UdpStreamer(args.h264_port, width=args.h264_width, fps=args.h264_fps, kbps=args.h264_kbps)
+            if args.h264_port else None)
     trigger = trigger_from_args(args.mavlink, args) if args.mavlink else None
 
     robot = make_robot(args.port, max(args.max_step_deg, args.approach_step_deg, args.teleop_step_deg)
@@ -878,6 +889,8 @@ def main():
             if link_was_ok and not link_ok:
                 stop_arm(f"LINK LOST: no word from the ground station for {args.link_timeout_s:.0f} s")
             link_was_ok = link_ok
+            if h264 is not None:   # to the ground station while it is heard (nothing otherwise)
+                h264.set_destination(args.h264_host or (link.peer[0] if link_ok else None))
             if trigger is not None:
                 requested, rc_why = trigger.poll()
                 if requested != rc_ok:
@@ -937,6 +950,8 @@ def main():
                 streamer.publish(color)
             if raw_out is not None:
                 raw_out.publish(color)
+            if h264 is not None:
+                h264.publish(color)
             perf.lap("out")
             perf.frame(seq.plan_s)
             if args.display == "window":
@@ -969,7 +984,7 @@ def main():
         if trigger is not None:
             trigger.close()
         robot.disconnect()
-        for out in (link, streamer, raw_out):
+        for out in (link, streamer, raw_out, h264):
             if out is not None:
                 out.close()
 

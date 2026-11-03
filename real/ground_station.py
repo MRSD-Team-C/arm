@@ -5,12 +5,14 @@ Runs on the operator's computer; needs only OpenCV + numpy (no RealSense, and
 no lerobot unless a leader arm is used). Start visual_servo on the robot
 computer with --remote, then:
 
-    # video over Herelink (robot HDMI/DP -> air unit -> ground unit RTSP)
-    python -m real.ground_station --video rtsp://192.168.42.129:8554/fpv_stream --link udp:192.168.144.20:5005
-    # video over IP (visual_servo --stream-port 8080)
+    # H.264 over IP, e.g. over Herelink's Ethernet (rod_servo --h264-port 5600)
+    python -m real.ground_station --video udp://0.0.0.0:5600 --link udp:192.168.144.20:5005
+    # MJPEG over IP (--stream-port 8080)
     python -m real.ground_station --video http://<robot-ip>:8080/stream.mjpg --link udp:<robot-ip>:5005
+    # video over Herelink's own channel (robot HDMI/DP -> air unit -> ground unit RTSP)
+    python -m real.ground_station --video rtsp://192.168.42.129:8554/fpv_stream --link udp:192.168.144.20:5005
     # with the SO-101 leader arm plugged in, for teleop
-    python -m real.ground_station --video rtsp://192.168.42.129:8554/fpv_stream --link udp:192.168.144.20:5005 --leader-port /dev/ttyACM0
+    python -m real.ground_station --video udp://0.0.0.0:5600 --link udp:192.168.144.20:5005 --leader-port /dev/ttyACM0
 
 Controls: buttons under the video (grayed out while they would be refused).
   START        the arm may follow a target from now on
@@ -44,6 +46,7 @@ says stop; "no leader arm data": the robot hears no leader frames). With
 """
 
 import argparse
+import os
 import threading
 import time
 
@@ -71,6 +74,13 @@ class LatestFrameReader:
 
     def __init__(self, url, retry_s=1.0, timeout_ms=3000):
         self.url, self.retry_s, self.timeout_ms = url, retry_s, timeout_ms
+        if url.startswith("udp:"):
+            # rod_servo's H.264 stream: decode each frame as it arrives (no reorder or
+            # demuxer buffering); probe long enough to see a keyframe (one a second).
+            os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS",
+                                  "fflags;nobuffer|flags;low_delay|probesize;1000000|analyzeduration;2000000"
+                                  "|fifo_size;1000000|overrun_nonfatal;1")
+            self.timeout_ms = max(timeout_ms, 5000)
         self._lock = threading.Lock()
         self._frame, self._t = None, None
         self._stop = threading.Event()
@@ -80,9 +90,12 @@ class LatestFrameReader:
     def _run(self):
         while not self._stop.is_set():
             # Bounded open/read, so a dead stream reconnects and close() can join.
+            # One decoder thread: frame threading holds back a frame per thread (~0.5 s
+            # of H.264 at 15 fps on a laptop's cores).
             cap = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG,
                                    [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, self.timeout_ms,
-                                    cv2.CAP_PROP_READ_TIMEOUT_MSEC, self.timeout_ms])
+                                    cv2.CAP_PROP_READ_TIMEOUT_MSEC, self.timeout_ms,
+                                    cv2.CAP_PROP_N_THREADS, 1])
             while cap.isOpened() and not self._stop.is_set():
                 ok, frame = cap.read()
                 if not ok:
@@ -167,7 +180,9 @@ def _slider_value(s, x):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--video", required=True, help="video URL, e.g. http://<robot-ip>:8080/stream.mjpg")
+    p.add_argument("--video", required=True,
+                   help="video URL: udp://0.0.0.0:5600 (rod_servo --h264-port 5600) or "
+                        "http://<robot-ip>:8080/stream.mjpg (--stream-port 8080)")
     p.add_argument("--link", required=True, help="command link, e.g. udp:<robot-ip>:5005")
     p.add_argument("--leader-port", default=None,
                    help="serial port of the SO-101 leader arm, for teleop (e.g. /dev/ttyACM0)")

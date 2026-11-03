@@ -9,9 +9,10 @@
 # Run it with compose.yaml (devices, calibration volume, restart policy).
 FROM python:3.12-slim-trixie
 
-# pyrealsense2's wheel links against the system libusb and libudev.
+# pyrealsense2's wheel links against the system libusb and libudev; ffmpeg (with
+# libx264) encodes rod_servo's H.264 video (--h264-port).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libusb-1.0-0 libudev1 \
+    && apt-get install -y --no-install-recommends libusb-1.0-0 libudev1 ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 # CPU torch from PyTorch's index first, so LeRobot doesn't pull the CUDA build.
@@ -33,4 +34,4 @@ COPY tools tools
 # calibration/ is per arm and per camera mount: compose.yaml mounts it from the host.
 
 ENV PYTHONUNBUFFERED=1
-CMD ["python", "-m", "real.rod_servo", "--remote", "udp:5005", "--stream-port", "8080", "--display", "none"]
+CMD ["python", "-m", "real.rod_servo", "--remote", "udp:5005", "--h264-port", "5600", "--stream-port", "8080", "--display", "none"]

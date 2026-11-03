@@ -348,9 +348,13 @@ while targets are queued.
 
 The arm, its D435 and the Jetson ride on the drone; the operator's laptop is
 on the ground. The Jetson runs `rod_servo` (the rod arm, `WRIST_ROD_NOTES.md`)
-in Docker. Both the annotated video (MJPEG over HTTP, port 8080) and the
-ground station's commands (UDP 5005) go over the Herelink's Ethernet link; the
-Jetson's display is not used, so its desktop (gdm, AnyDesk) doesn't matter.
+in Docker. Both the annotated video and the ground station's commands (UDP
+5005) go over the Herelink's Ethernet link; the Jetson's display is not used, so
+its desktop (gdm, AnyDesk) doesn't matter. The video is H.264 over UDP to the
+ground station's port 5600 (`--h264-port`; 1280x720, up to 30 fps, 2.5 Mbit/s,
+encoded by ffmpeg/libx264 -- the Orin Nano has no hardware H.264 encoder), sent
+while the ground station is heard. MJPEG over HTTP (`--stream-port 8080`) stays
+as a fallback, encoded only while someone watches it.
 
 ```
 D435 -USB3- Jetson: rod_servo (Docker) --MJPEG :8080 / UDP 5005-- air unit Ethernet (5-pin to RJ45)
@@ -358,9 +362,12 @@ D435 -USB3- Jetson: rod_servo (Docker) --MJPEG :8080 / UDP 5005-- air unit Ether
 ```
 
 That link carried about 17 Mbit/s Jetson -> laptop (UDP, 2026-11-02, short
-range; 15 Mbit/s without loss). The stream defaults to 640 px wide, JPEG
-quality 60, at most 15 fps: ~3 Mbit/s (`--stream-width`, `--stream-quality`,
-`--stream-fps`). 960 px / 70 / 26 fps took 11 Mbit/s and ~0.6 of a core.
+range; 15 Mbit/s without loss). H.264: `--h264-width`, `--h264-fps`,
+`--h264-kbps`. The receiver runs ~2 frames behind (on a laptop loopback 83 ms at
+30 fps, 154 ms at 15), and a lost packet smears the picture until the next
+keyframe (one a second). MJPEG: 640 px wide, JPEG quality 60, at most 15 fps,
+~3 Mbit/s (`--stream-width`, `--stream-quality`, `--stream-fps`); 960 px / 70 /
+26 fps took 11 Mbit/s and ~0.6 of a core.
 
 The VIO stack has priority on the Jetson: the D456 (serial 333422300181) and
 the FTDI cable to the flight controller (`/dev/ttyUSB0`, MAVROS) belong to VIO,
@@ -424,7 +431,8 @@ The arm steps to the home pose and waits for **START** from the ground station:
 
 ```
 # laptop
-python -m real.ground_station --video http://192.168.144.20:8080/stream.mjpg --link udp:192.168.144.20:5005
+python -m real.ground_station --video udp://0.0.0.0:5600 --link udp:192.168.144.20:5005
+# MJPEG instead: --video http://192.168.144.20:8080/stream.mjpg
 # with the leader arm for TELEOP: add --leader-port /dev/ttyACM0
 ```
 

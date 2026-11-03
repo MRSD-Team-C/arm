@@ -9,16 +9,24 @@ RawFrameServer: raw frames over local TCP for tools/hdmi_out.sh, which shows
 them on the HDMI/DP output (e.g. into a Herelink air unit) through GStreamer
 and DRM -- no JPEG, no desktop, scaling in hardware.
 
+H264UdpStreamer: H.264 in MPEG-TS over UDP to the ground station, encoded by an
+ffmpeg process (libx264): a fraction of MJPEG's bit rate for the same picture,
+and no TCP retransmission stalls over a radio link. Watched with
+real.ground_station --video udp://0.0.0.0:<port>.
+
 publish() only keeps a reference copy of the newest frame, and only while
 someone is connected; background threads encode and send it, so the control
 loop never waits on encoding or on a slow client. Each client always gets the
 newest frame: a client that falls behind skips frames instead of building up
 delay.
 
-Standard library + OpenCV only (no Flask needed on the robot computer).
+Standard library + OpenCV only (no Flask needed on the robot computer); the
+H.264 stream needs the ffmpeg program.
 """
 
+import shutil
 import socket
+import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -184,3 +192,117 @@ class RawFrameServer:
             self._closed = True
             self._cond.notify_all()
         self._sock.close()
+
+
+class H264UdpStreamer:
+    """H.264 in MPEG-TS over UDP to port on one host: set_destination(host), e.g.
+    the ground station's address from the command link; None sends nothing (and
+    costs nothing). An ffmpeg process (libx264, ultrafast + zerolatency: no
+    B-frames, no lookahead) reads raw frames on stdin; it is started for each
+    destination or frame size, and again (at most once a second) if it dies. A
+    keyframe every gop_s with the stream headers repeated, so a receiver that
+    joins late or lost packets has a whole picture again within gop_s.
+
+    The Orin Nano has no hardware H.264 encoder: libx264 took up to ~10 ms a
+    1280x720 frame on its CPU (every frame a keyframe; others cost less).
+    """
+
+    def __init__(self, port, width=1280, fps=15.0, kbps=2500, gop_s=1.0, ffmpeg="ffmpeg"):
+        self.ffmpeg = shutil.which(ffmpeg)
+        if self.ffmpeg is None:
+            raise RuntimeError(f"H.264 video needs the {ffmpeg} program")
+        self.port, self.width, self.fps, self.kbps, self.gop_s = port, width, fps, kbps, gop_s
+        self._min_dt = 1.0 / fps
+        self._t_next = 0.0                       # publish() takes no frame before this (monotonic)
+        self._cond = threading.Condition()
+        self._frame, self._frame_id = None, 0   # newest published frame (BGR)
+        self._host = None
+        self._closed = False
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def set_destination(self, host):
+        with self._cond:
+            if host != self._host:
+                self._host = host
+                self._cond.notify_all()
+
+    def publish(self, frame):
+        """Offer the newest frame (BGR). Cheap: a copy only while there is a destination,
+        and at most fps a second."""
+        now = time.monotonic()
+        with self._cond:
+            if self._host is None or self._closed or now < self._t_next:
+                return
+            self._t_next = max(self._t_next, now - self._min_dt) + self._min_dt
+            self._frame = frame.copy()
+            self._frame_id += 1
+            self._cond.notify_all()
+
+    def _command(self, host, w, h):
+        return [self.ffmpeg, "-hide_banner", "-loglevel", "error",
+                "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-framerate", f"{self.fps:g}",
+                "-use_wallclock_as_timestamps", "1", "-i", "pipe:0",
+                "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p",
+                "-b:v", f"{self.kbps}k", "-maxrate", f"{self.kbps}k", "-bufsize", f"{self.kbps // 2}k",
+                "-g", str(max(1, round(self.gop_s * self.fps))), "-x264-params", "repeat-headers=1",
+                "-fps_mode", "passthrough",
+                "-f", "mpegts", "-muxdelay", "0", "-flush_packets", "1",
+                f"udp://{host}:{self.port}?pkt_size=1316"]
+
+    @staticmethod
+    def _stop(proc):
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        proc.terminate()
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+    def _run(self):
+        proc, key, done, t_start = None, None, 0, -1.0   # key: (host, (w, h)) of the running ffmpeg
+        try:
+            while True:
+                with self._cond:
+                    self._cond.wait_for(lambda: self._closed or self._frame_id != done
+                                        or (proc is not None and self._host != key[0]), timeout=1.0)
+                    if self._closed:
+                        return
+                    host, frame, new = self._host, self._frame, self._frame_id != done
+                    done = self._frame_id
+                if proc is not None and (host != key[0] or proc.poll() is not None):
+                    self._stop(proc)
+                    proc = None
+                if host is None or not new:
+                    continue
+                h, w = frame.shape[:2]
+                if w > self.width:   # x264 wants even sizes
+                    frame = cv2.resize(frame, (self.width // 2 * 2, round(h * self.width / w) // 2 * 2),
+                                       interpolation=cv2.INTER_AREA)
+                    h, w = frame.shape[:2]
+                if proc is not None and key[1] != (w, h):
+                    self._stop(proc)
+                    proc = None
+                if proc is None:
+                    if time.monotonic() - t_start < 1.0:
+                        continue   # it just died: try again with a later frame
+                    t_start = time.monotonic()
+                    proc = subprocess.Popen(self._command(host, w, h), stdin=subprocess.PIPE)
+                    key = (host, (w, h))
+                try:
+                    proc.stdin.write(frame.tobytes())
+                except OSError:      # ffmpeg died: restarted with a later frame
+                    self._stop(proc)
+                    proc = None
+        finally:
+            if proc is not None:
+                self._stop(proc)
+
+    def close(self):
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+        self._thread.join(timeout=5.0)
