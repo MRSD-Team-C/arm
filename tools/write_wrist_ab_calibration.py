@@ -7,7 +7,8 @@ The zero pose is calibration/ab_zero.json: each servo's encoder position
 ("actual", independent of Homing_Offset) recorded there. Homing_Offset =
 actual - 2047 makes the servo read 2047 at that pose, and limits symmetric
 about 2047 keep lerobot's DEGREES zero (the middle of range_min..range_max)
-on it. B only uses [-95, +5] deg; that is enforced by the URDF, not here.
+on it. B's limits are the whole turn (0..4094, +-179.96 deg), for teleop to copy
+the leader's roll; the VS keeps B in [-95, +5] deg by the URDF.
 
 Only servos 5 and 6 are touched; torque stays off. Without --write this only
 prints the plan.
@@ -25,7 +26,8 @@ from lerobot.motors import Motor, MotorNormMode
 from lerobot.motors.feetech import FeetechMotorsBus
 from lerobot.utils.constants import HF_LEROBOT_CALIBRATION
 
-PORT = "/dev/ttyACM0"
+from real.rod_common import ARM_PORT
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ZERO_PATH = os.path.join(ROOT, "calibration", "ab_zero.json")
 ROBOT_ID = "my_awesome_follower_arm"
@@ -34,14 +36,14 @@ CALIB_FILES = [os.path.join(HF_LEROBOT_CALIBRATION, "robots", "so_follower", f"{
                os.path.join(ROOT, "calibration", "lerobot", f"{ROBOT_ID}.json")]
 
 CENTER = 2047                                   # lerobot's half-turn homing position
-LIMIT_DEG = {"wrist_roll": 95.0, "gripper": 85.0}  # symmetric hardware limits (A's hard stops: +-86.6)
+LIMIT_DEG = {"wrist_roll": 180.0, "gripper": 85.0}  # symmetric hardware limits (A's hard stops: +-86.6)
 
 
 def plan():
     zero = json.load(open(ZERO_PATH))
     out = {}
     for motor, lim in LIMIT_DEG.items():
-        half = round(lim * 4096 / 360)
+        half = min(round(lim * 4096 / 360), CENTER)  # B: the whole turn, 0..4094
         out[motor] = {"homing_offset": zero[motor]["actual"] - CENTER,
                       "range_min": CENTER - half, "range_max": CENTER + half}
     return out
@@ -52,9 +54,11 @@ def main():
     ap.add_argument("--write", action="store_true", help="write to the servos and the calibration file")
     args = ap.parse_args()
 
+    if not os.path.exists(ARM_PORT):  # never another arm's ttyACM0 (the leader's, on the laptop)
+        raise SystemExit(f"no follower arm at {ARM_PORT}")
     new = plan()
     calib = json.load(open(CALIB_FILES[0]))
-    bus = FeetechMotorsBus(port=PORT, motors={m: Motor(calib[m]["id"], "sts3215", MotorNormMode.DEGREES) for m in new})
+    bus = FeetechMotorsBus(port=ARM_PORT, motors={m: Motor(calib[m]["id"], "sts3215", MotorNormMode.DEGREES) for m in new})
     bus.connect(handshake=False)
     try:
         for m, v in new.items():
