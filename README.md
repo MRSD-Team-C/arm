@@ -402,9 +402,13 @@ docker compose run -d --name arm-servo --rm servo
 docker logs -f arm-servo                   # optional; a "perf:" line every 5 s
 ```
 
-The video used to go out of the Jetson's DisplayPort into the air unit's HDMI 1
-(`--video-out raw:5600` + `tools/hdmi_out.sh`, still available). That needs the
-display to itself: gdm, and so AnyDesk, had to be stopped.
+**The arm's view on the Herelink controller's screen (optional).** For QGC on
+the controller, add `--video-out raw:5600` to the servo command and run
+`systemd-run --user --unit=hdmi-out ~/arm/tools/hdmi_out.sh`. It shows the video
+in a window on the Jetson's desktop, and the desktop goes out of the
+DisplayPort into the air unit's HDMI 1, so the controller sees the whole
+desktop with that window. gdm and AnyDesk keep running (don't stop gdm or use
+`nvdrmvideosink`: direct DRM output fights GNOME for the display).
 
 `servo` runs `real.rod_servo`: click a point of the tag board in the ground
 station and the rod holds 5 mm off it. With the leader arm on the laptop
