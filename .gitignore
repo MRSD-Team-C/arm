@@ -10,3 +10,6 @@ calibration/tag_pair.json
 calibration/grid_waypoints.json
 calibration/home_pose.json.bak
 calibration/tag_calibration_points.json.bak*
+
+# tools/monitor_jetson.py recordings
+logs/

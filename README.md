@@ -428,8 +428,17 @@ loss).
 
 **Compute check next to VIO.** Each `perf:` line gives the loop rate, the mean
 ms per stage (`wait` for the camera = slack; `tags`, `wall` are the main
-CPU work) and how long the plans took. Compare with VIO running and stopped,
-and watch `tegrastats` / `docker stats` alongside.
+CPU work) and how long the plans took. Compare with VIO running and stopped.
+`tools/monitor_jetson.py` records the whole Jetson and plots it -- system CPU /
+RAM / GPU, CPU cores and RAM per group (rod_servo main, its planner, ffmpeg,
+the VIO container, desktop & remote, other), rod_servo's loop rate, and the
+arm's START / STOP / TELEOP / target events:
+
+```
+# on the Jetson host (not in Docker), while the arm (and VIO) run
+python3 tools/monitor_jetson.py record              # Ctrl-C to stop; --interval 5, --duration S
+python3 tools/monitor_jetson.py plot logs/monitor-<date>-<time>   # -> monitor.png there
+```
 
 The arm steps to the home pose and waits for **START** from the ground station:
 
