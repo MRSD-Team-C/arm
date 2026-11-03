@@ -61,6 +61,9 @@ at up to --teleop-step-deg per tick (real.teleop.TeleopFollower), inside the
 chain's limits. No wall avoidance in teleop: steer by the video. Leader -> rod
 arm (leader_to_rod): joints 1-4 as they are, B = leader roll + --roll-offset-deg,
 rod_tilt = (grip - 50) / 50 * --tilt-range-deg (half-open handle: straight rod).
+Teleop turns B over its servo's +-95 deg (TELEOP_ROLL_DEG; the VS keeps the URDF's
+-95..+5), and past that the roll is mirrored, (B + 180, -rod_tilt), so B follows all
+the way round, swinging 180 deg (and the rod tilt flipping) at +-90 deg.
 AUTO hands back: hold, home after --home-after-s unless a point is clicked (or
 back away first if the wall is in the clearance). STOP, the link or the leader
 frames dropping for --link-timeout-s, or the RC switch: home now.
@@ -92,10 +95,26 @@ CLICK_PX = 40
 ESCAPE_M = 0.06            # back-off distance when the wall comes into the arm's clearance
 ALERT_S = 10.0             # how long the ground station shows "can't plan to ..." after a target is given up
 CONTACT_VIOLATION_M = 0.002  # at contact: back out when the wall comes this far into the clearance
-# Teleop: B = leader wrist roll + this. B's zero moved when its Homing_Offset was
-# rewritten (1705 -> -374, degree midpoint 2047.5 -> 2047), so the leader's wrist and
-# B still turn alike: the old home's roll, 85 deg, is B = -92.
-ROLL_OFFSET_DEG = -177.27
+# Teleop: B = leader wrist roll + this. The leader's roll reads 0 with its trigger's
+# axis parallel to wrist_flex's and both rising the same way (Homing_Offset 200,
+# 2026-11-02), as B = 0 is defined; seen from the front that pose is the follower's
+# B = 0 turned 180 deg, and the arms should look alike.
+ROLL_OFFSET_DEG = 180.0
+MIRROR_HYST_DEG = 10.0     # teleop: leader roll past the mirror switch before B swings to the other side
+# Teleop: B's reading limit, both ways (its servo registers'). The URDF's -95..+5 (one
+# side, for IK) is the VS's; teleop can turn B over the whole 190 deg, so with the
+# mirror it follows the leader all the way round.
+TELEOP_ROLL_DEG = 95.0
+
+
+def teleop_limits(chain, off, lo, hi):
+    """(reading limits lo, hi deg, model limits lower, upper deg) for teleop: the chain's,
+    but B (index 4) over +-TELEOP_ROLL_DEG."""
+    lo_d, hi_d = np.degrees(lo), np.degrees(hi)
+    lower, upper = np.degrees(chain.lower), np.degrees(chain.upper)
+    lo_d[4], hi_d[4] = -TELEOP_ROLL_DEG, TELEOP_ROLL_DEG
+    lower[4], upper[4] = lo_d[4] + np.degrees(off[4]), hi_d[4] + np.degrees(off[4])
+    return lo_d, hi_d, lower, upper
 
 
 # ------------------------------------------------------------ targets
@@ -161,19 +180,34 @@ def plan_job(model, q, point, n, params):
         return None, str(e)
 
 
-def leader_to_rod(q_leader, lo_deg, hi_deg, tilt_range_deg, roll_offset_deg=ROLL_OFFSET_DEG):
-    """Rod-arm servo readings (deg, chain order) for a leader frame (deg; gripper 0-100).
+def leader_to_rod(q_leader, lo_deg, hi_deg, tilt_range_deg, roll_offset_deg=ROLL_OFFSET_DEG, mirrored=False):
+    """Rod-arm servo readings (deg, chain order) for a leader frame (deg; gripper 0-100),
+    and whether B is mirrored.
 
     The leader is unchanged, so its angles are the old gripper arm's: joints 1-4 as
-    they are; B = roll + roll_offset_deg, outside B's reading limits lo_deg[4]..hi_deg[4]
-    the nearer one around the circle; A = (grip - 50) / 50 * tilt_range_deg, so a
-    half-open handle keeps the rod straight (tilt_range_deg 0 holds A at 0)."""
+    they are; B = roll + roll_offset_deg and A = (grip - 50) / 50 * tilt_range_deg, so
+    a half-open handle keeps the rod straight (tilt_range_deg 0 holds A at 0). B only
+    has lo_deg[4]..hi_deg[4], so the leader is mirrored -- (B + 180, -A) points the rod
+    the same way -- when that is further inside the limits, by MIRROR_HYST_DEG against
+    the previous call's `mirrored`; what is still outside (a range under 180 deg) is
+    clamped to the nearer limit around the circle."""
+    lo, hi = lo_deg[4], hi_deg[4]
+
+    def inside(b):  # how far inside the limits (< 0: outside, around the circle)
+        return min(b - lo, hi - b) if lo <= b <= hi else -min((lo - b) % 360.0, (b - hi) % 360.0)
+
     q = np.array(q_leader[:5], dtype=float)
+    tilt = (q_leader[5] - 50.0) / 50.0 * tilt_range_deg
     b = (q[4] + roll_offset_deg + 180.0) % 360.0 - 180.0
-    if not lo_deg[4] <= b <= hi_deg[4]:
-        b = lo_deg[4] if (lo_deg[4] - b) % 360.0 < (b - hi_deg[4]) % 360.0 else hi_deg[4]
+    m = b + 180.0 if b < 0 else b - 180.0
+    mirrored = (inside(m) + MIRROR_HYST_DEG >= inside(b)) if mirrored else (
+        inside(m) > inside(b) + MIRROR_HYST_DEG)
+    if mirrored:
+        b, tilt = m, -tilt
+    if not lo <= b <= hi:
+        b = lo if (lo - b) % 360.0 < (b - hi) % 360.0 else hi
     q[4] = b
-    return np.append(q, (q_leader[5] - 50.0) / 50.0 * tilt_range_deg)
+    return np.append(q, tilt), mirrored
 
 
 class InlinePlanner:
@@ -791,9 +825,10 @@ def main():
     rc_ok, rc_why = trigger is None, "no trigger"
     # mode "teleop": the leader arm drives the arm (model angles = leader readings + off);
     # engaged once the sequencer has backed out of any contact
-    mode, teleop_engaged = "auto", False
-    teleop = TeleopFollower(np.degrees(chain.lower), np.degrees(chain.upper), args.teleop_step_deg,
-                            args.max_step_deg, args.max_lag_deg, gripper=False)
+    mode, teleop_engaged, roll_mirrored = "auto", False, False
+    t_lo, t_hi, t_lower, t_upper = teleop_limits(chain, off, lo, hi)
+    teleop = TeleopFollower(t_lower, t_upper, args.teleop_step_deg, args.max_step_deg, args.max_lag_deg,
+                            gripper=False)
     stop = []
     signal.signal(signal.SIGTERM, lambda *_: stop.append("SIGTERM"))
     clicks = []
@@ -951,8 +986,9 @@ def main():
                     if not teleop_engaged:  # from the last command, so the arm doesn't jump
                         teleop.engage(np.degrees(seq.cmd if seq.cmd is not None else q))
                         teleop_engaged = True
-                    goal = leader_to_rod(leader.q, np.degrees(lo), np.degrees(hi), args.tilt_range_deg,
-                                         args.roll_offset_deg) + np.degrees(off)
+                    goal, roll_mirrored = leader_to_rod(leader.q, t_lo, t_hi, args.tilt_range_deg,
+                                                        args.roll_offset_deg, roll_mirrored)
+                    goal = goal + np.degrees(off)
                     q_cmd = np.radians(teleop.update(np.degrees(q), goal, now - leader.t))
                     seq.take_over(q_cmd, now)
             if q_cmd is None:  # also while teleop waits for the back-out of a contact (target released)
@@ -1153,31 +1189,60 @@ def _teleop_self_test(chain, off, lo, hi, q_home):
     from real.teleop import TeleopFollower
 
     lo_d, hi_d = np.degrees(lo), np.degrees(hi)
-    rod = lambda q, tilt=85.0: leader_to_rod(q, lo_d, hi_d, tilt)  # noqa: E731
+    rod = lambda q, tilt=85.0: leader_to_rod(q, lo_d, hi_d, tilt)[0]  # noqa: E731
+    # B, A, mirrored for B = b unwrapped (roll offset 0), a fully open handle, and the previous `mirrored`
+    bam = lambda b, prev: (lambda r: (*r[0][4:], r[1]))(  # noqa: E731
+        leader_to_rod([0, 0, 0, 0, b, 100], lo_d, hi_d, 85.0, 0.0, prev))
     checks = [
-        np.allclose(rod([-4.4, 2.8, 96.0, -74.9, 84.97, 50]), [-4.4, 2.8, 96.0, -74.9, -92.3, 0], atol=0.01),
+        np.allclose(rod([-4.4, 2.8, 96.0, -74.9, 87.7, 50]), [-4.4, 2.8, 96.0, -74.9, -92.3, 0], atol=0.01),
         np.isclose(rod([0, 0, 0, 0, 90, 0])[5], -85) and np.isclose(rod([0, 0, 0, 0, 90, 100])[5], 85),
         rod([0, 0, 0, 0, 90, 100], tilt=0.0)[5] == 0,
-        np.isclose(rod([0, 0, 0, 0, 82.27, 50])[4], lo_d[4]) and np.isclose(rod([0, 0, 0, 0, -177.73, 50])[4], hi_d[4]),
-        rod([0, 0, 0, 0, -10, 50])[4] == lo_d[4] and rod([0, 0, 0, 0, -150, 50])[4] == hi_d[4],  # nearer limit
+        np.isclose(rod([0, 0, 0, 0, 85, 50])[4], lo_d[4]) and np.isclose(rod([0, 0, 0, 0, -175, 50])[4], hi_d[4]),
+        np.allclose(bam(-30, False), (-30, 85, False)) and np.allclose(bam(-30, True), (-30, 85, False)),
+        np.allclose(bam(150, False), (-30, -85, True)) and np.allclose(bam(-170, True), (hi_d[4], -85, True)),
+        # between the limits both are clamped; the switch is halfway (45 deg past +5), +-5 deg hysteresis
+        np.allclose(bam(48, False), (hi_d[4], 85, False)) and np.allclose(bam(48, True), (lo_d[4], -85, True)),
+        np.allclose(bam(52, False), (lo_d[4], -85, True)) and np.allclose(bam(38, True), (hi_d[4], 85, False)),
+        np.allclose(bam(-130, False), (lo_d[4], 85, False)) and np.allclose(bam(-142, False), (hi_d[4], -85, True)),
     ]
-    # leader 10 deg off home on every joint (servo readings), rod tilted 20 deg
+    # teleop's B: +-95, so the leader is followed all the way round; the switch is in the
+    # 10 deg both reach (85..95), so nothing is clamped
+    t_lo, t_hi, t_lower, t_upper = teleop_limits(chain, off, lo, hi)
+    tbam = lambda b, prev: (lambda r: (*r[0][4:], r[1]))(  # noqa: E731
+        leader_to_rod([0, 0, 0, 0, b, 100], t_lo, t_hi, 85.0, 0.0, prev))
+    checks += [
+        np.allclose([t_lo[4], t_hi[4]], [-95, 95]) and np.isclose(t_upper[4] - t_lower[4], 190),
+        np.allclose(tbam(60, False), (60, 85, False)) and np.allclose(tbam(94, False), (94, 85, False)),
+        np.allclose(tbam(96, False), (-84, -85, True)) and np.allclose(tbam(86, True), (-94, -85, True)),
+        np.allclose(tbam(84, True), (84, 85, False)) and np.allclose(tbam(-150, False), (30, -85, True)),
+        all(abs(tbam(b, p)[0]) <= 95 for b in range(-180, 181, 5) for p in (False, True)),
+    ]
+    # leader 10 deg off home on every joint (servo readings), rod tilted 20 deg; then B to
+    # +60, outside the VS's limits, before AUTO takes over
     home_r = np.degrees(q_home - off)
     leader = list(home_r[:4] + [10, -10, 10, 10]) + [home_r[4] + 10 - ROLL_OFFSET_DEG, 50 + 20 / 85 * 50]
-    goal = np.clip(rod(leader) + np.degrees(off), np.degrees(chain.lower), np.degrees(chain.upper))
+    trod = lambda q: leader_to_rod(q, t_lo, t_hi, 85.0)[0] + np.degrees(off)  # noqa: E731
     seq = RodSequencer(chain, Params(home_after_s=1.0), q_home, log=lambda s: None)
-    teleop = TeleopFollower(np.degrees(chain.lower), np.degrees(chain.upper), 4.0, 1.0, 10.0, gripper=False)
+    teleop = TeleopFollower(t_lower, t_upper, 4.0, 1.0, 10.0, gripper=False)
     q, now = q_home.copy(), 0.0
     seq.tick(now, q, None, None, None)
     teleop.engage(np.degrees(seq.cmd))
-    for _ in range(90):   # 3 s of teleop
-        now += 1 / 30
-        cmd = np.radians(teleop.update(np.degrees(q), rod(leader) + np.degrees(off), 0.0))
-        seq.take_over(cmd, now)
-        q = q + np.clip(cmd - q, -np.radians(3), np.radians(3))
-    checks += [teleop.aligned, np.allclose(np.degrees(q), goal, atol=0.01), seq.state == "idle",
-               seq.target is None and not seq.at_home]
-    for _ in range(150):  # AUTO: hold for home_after_s, then home
+
+    def follow(s):
+        nonlocal q, now
+        for _ in range(round(30 * s)):
+            now += 1 / 30
+            cmd = np.radians(teleop.update(np.degrees(q), trod(leader), 0.0))
+            seq.take_over(cmd, now)
+            q = q + np.clip(cmd - q, -np.radians(3), np.radians(3))
+
+    follow(3.0)
+    checks += [teleop.aligned, np.allclose(np.degrees(q), np.clip(trod(leader), t_lower, t_upper), atol=0.01),
+               seq.state == "idle", seq.target is None and not seq.at_home]
+    leader[4] = 60.0 - ROLL_OFFSET_DEG
+    follow(3.0)
+    checks += [np.isclose(np.degrees(q - off)[4], 60.0, atol=0.01)]
+    for _ in range(300):  # AUTO: hold for home_after_s, then home (B from +60)
         now += 1 / 30
         q = q + np.clip(seq.tick(now, q, None, None, None) - q, -np.radians(3), np.radians(3))
     checks += [seq.at_home, np.allclose(q, q_home, atol=1e-6)]
