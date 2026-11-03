@@ -5,7 +5,10 @@ Runs on the operator's computer; needs only OpenCV + numpy (no RealSense, and
 no lerobot unless a leader arm is used). Start visual_servo on the robot
 computer with --remote, then:
 
-    # H.264 over IP, e.g. over Herelink's Ethernet (rod_servo --h264-port 5600)
+    # the drone over Herelink: H.264 from rod_servo --h264-port 5600, the Jetson at
+    # 192.168.144.20, and the leader arm if it is plugged in -- all defaults
+    python -m real.ground_station
+    # H.264 over IP, spelled out
     python -m real.ground_station --video udp://0.0.0.0:5600 --link udp:192.168.144.20:5005
     # MJPEG over IP (--stream-port 8080)
     python -m real.ground_station --video http://<robot-ip>:8080/stream.mjpg --link udp:<robot-ip>:5005
@@ -56,6 +59,12 @@ import numpy as np
 from real.remote_link import open_ground_link
 
 WIN = "Ground station"
+# Defaults for the drone: the Jetson over Herelink, its H.264 video (rod_servo
+# --h264-port 5600), and the operator's SO-101 leader arm by its USB serial number
+# (the follower's is 5B7A000362), so it can't swap with another USB serial device.
+VIDEO = "udp://0.0.0.0:5600"
+LINK = "udp:192.168.144.20:5005"
+LEADER_PORT = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B7A001385-if00"
 UI_W = 1280          # bar layout width in px; scaled to the video's width
 BTN_H, BTN_PAD = 44, 10   # button row: button height, padding around and between buttons
 LINE_H = 26          # status text line height
@@ -180,17 +189,22 @@ def _slider_value(s, x):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--video", required=True,
-                   help="video URL: udp://0.0.0.0:5600 (rod_servo --h264-port 5600) or "
+    p.add_argument("--video", default=VIDEO,
+                   help="video URL: udp://0.0.0.0:5600 (rod_servo --h264-port 5600; the default) or "
                         "http://<robot-ip>:8080/stream.mjpg (--stream-port 8080)")
-    p.add_argument("--link", required=True, help="command link, e.g. udp:<robot-ip>:5005")
-    p.add_argument("--leader-port", default=None,
-                   help="serial port of the SO-101 leader arm, for teleop (e.g. /dev/ttyACM0)")
+    p.add_argument("--link", default=LINK, help=f"command link, udp:<robot-ip>:5005 (default {LINK})")
+    p.add_argument("--leader-port", default=LEADER_PORT if os.path.exists(LEADER_PORT) else None,
+                   help="serial port of the SO-101 leader arm, for teleop (default: the team's leader "
+                        "arm if it is plugged in; 'none': no leader arm)")
     p.add_argument("--leader-id", default=None,
                    help="the leader arm's LeRobot calibration id (in calibration/lerobot/)")
     p.add_argument("--leader-hz", type=float, default=30.0, help="leader frames sent per second")
     args = p.parse_args()
 
+    if args.leader_port == "none":
+        args.leader_port = None
+    if args.leader_port is None:
+        print(f"no leader arm (looked for {LEADER_PORT}): TELEOP is off")
     link = open_ground_link(args.link)
     streamer = None
     if args.leader_port:

@@ -435,9 +435,11 @@ The arm steps to the home pose and waits for **START** from the ground station:
 
 ```
 # laptop
-python -m real.ground_station --video udp://0.0.0.0:5600 --link udp:192.168.144.20:5005
+python -m real.ground_station
+# defaults: --video udp://0.0.0.0:5600 (H.264) --link udp:192.168.144.20:5005, and the
+# leader arm (/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B7A001385-if00) for TELEOP
+# if it is plugged in (--leader-port none: without it)
 # MJPEG instead: --video http://192.168.144.20:8080/stream.mjpg
-# with the leader arm for TELEOP: add --leader-port /dev/ttyACM0
 ```
 
 **Stop.** **STOP** in the ground station sends the arm home and keeps it there.
