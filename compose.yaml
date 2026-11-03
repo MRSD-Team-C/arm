@@ -1,7 +1,8 @@
 # Rod-arm visual servo (real/rod_servo.py) on the Jetson, driven from the ground
 # station over Herelink (see README, "Jetson + Herelink deployment"): commands on
-# UDP 5005, annotated video as raw frames on localhost:5600 for tools/hdmi_out.sh
-# (HDMI/DP -> Herelink air unit), a perf line in the log every 5 s. The arm and
+# UDP 5005, annotated video as MJPEG on http://<jetson>:8080/stream.mjpg over the
+# same IP link (640 px, ~3 Mbit/s; the Jetson's display is not used, so its desktop
+# and AnyDesk don't matter), a perf line in the log every 5 s. The arm and
 # camera are pinned by serial in real/rod_common.py and so101/camera_config.py.
 # RC emergency stop: set ARM_MAVLINK_URL to the arm's own MAVLink endpoint (never
 # the VIO FTDI cable) before starting. The old gripper-arm scripts (visual_servo,
@@ -34,4 +35,4 @@ services:
       - ./calibration:/app/calibration  # per-arm calibration and home pose
       # LeRobot's motor calibration, where every script looks for it by default
       - ./calibration/lerobot:/root/.cache/huggingface/lerobot/calibration/robots/so_follower
-    command: [python, -m, real.rod_servo, --remote, "udp:5005", --video-out, "raw:5600", --display, none]
+    command: [python, -m, real.rod_servo, --remote, "udp:5005", --stream-port, "8080", --display, none]

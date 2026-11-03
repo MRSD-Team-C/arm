@@ -348,16 +348,19 @@ while targets are queued.
 
 The arm, its D435 and the Jetson ride on the drone; the operator's laptop is
 on the ground. The Jetson runs `rod_servo` (the rod arm, `WRIST_ROD_NOTES.md`)
-in Docker with no desktop: the
-annotated video goes out of the Jetson's DisplayPort into the Herelink air
-unit's HDMI 1, and the ground station sends start / target / stop over the
-Herelink's Ethernet link.
+in Docker. Both the annotated video (MJPEG over HTTP, port 8080) and the
+ground station's commands (UDP 5005) go over the Herelink's Ethernet link; the
+Jetson's display is not used, so its desktop (gdm, AnyDesk) doesn't matter.
 
 ```
-D435 -USB3- Jetson: visual_servo (Docker) -raw frames, localhost:5600-> tools/hdmi_out.sh -DP->HDMI-> air unit HDMI 1
-                    visual_servo <-UDP 5005-- air unit Ethernet (5-pin to RJ45) <- radio ->
-ground unit (Herelink controller) -USB tethering-> laptop: real.ground_station
+D435 -USB3- Jetson: rod_servo (Docker) --MJPEG :8080 / UDP 5005-- air unit Ethernet (5-pin to RJ45)
+                    <- radio -> ground unit (Herelink controller) -USB tethering-> laptop: real.ground_station
 ```
+
+That link carried about 17 Mbit/s Jetson -> laptop (UDP, 2026-11-02, short
+range; 15 Mbit/s without loss). The stream defaults to 640 px wide, JPEG
+quality 60, at most 15 fps: ~3 Mbit/s (`--stream-width`, `--stream-quality`,
+`--stream-fps`). 960 px / 70 / 26 fps took 11 Mbit/s and ~0.6 of a core.
 
 The VIO stack has priority on the Jetson: the D456 (serial 333422300181) and
 the FTDI cable to the flight controller (`/dev/ttyUSB0`, MAVROS) belong to VIO,
@@ -388,16 +391,13 @@ or the controller sleeping): turn tethering back on and add it again.
 ```
 docker compose build servo                 # after every code change
 docker compose run --rm servo python -m real.save_home_pose   # once per arm mount, see below
-sudo systemctl stop gdm                    # free the display output (desktop is back after reboot,
-                                           #   or: sudo systemctl start gdm)
-systemd-run --user --unit=hdmi-out ~/arm/tools/hdmi_out.sh   # video to DP -> Herelink; waits for the servo
 docker compose run -d --name arm-servo --rm servo
 docker logs -f arm-servo                   # optional; a "perf:" line every 5 s
 ```
 
-If AnyDesk is used on the Jetson, its desktop takes the DisplayPort and the
-ground station shows it instead of the arm: `JETSON_DESKTOP.md` moves the desktop
-to a virtual screen (and back).
+The video used to go out of the Jetson's DisplayPort into the air unit's HDMI 1
+(`--video-out raw:5600` + `tools/hdmi_out.sh`, still available). That needs the
+display to itself: gdm, and so AnyDesk, had to be stopped (`JETSON_DESKTOP.md`).
 
 `servo` runs `real.rod_servo`: click a point of the tag board in the ground
 station and the rod holds 5 mm off it. With the leader arm on the laptop
@@ -416,7 +416,7 @@ the saved angles and flags any outside the URDF limits. Without a home marked
 loss).
 
 **Compute check next to VIO.** Each `perf:` line gives the loop rate, the mean
-ms per stage (`wait` for the camera = slack; `align`, `tags`, `wall` are the
+ms per stage (`wait` for the camera = slack; `tags`, `wall` are the main
 CPU work) and how long the plans took. Compare with VIO running and stopped,
 and watch `tegrastats` / `docker stats` alongside.
 
@@ -424,13 +424,9 @@ The arm steps to the home pose and waits for **START** from the ground station:
 
 ```
 # laptop
-python -m real.ground_station --video rtsp://192.168.42.129:8554/fpv_stream --link udp:192.168.144.20:5005
+python -m real.ground_station --video http://192.168.144.20:8080/stream.mjpg --link udp:192.168.144.20:5005
+# with the leader arm for TELEOP: add --leader-port /dev/ttyACM0
 ```
-
-The Herelink controller only serves the RTSP stream while its Video Sharing
-setting is on and a ground-station app (QGC / Solex) is running; its RTSP
-server often refuses every other connection, which the ground station rides
-out by reconnecting.
 
 **Stop.** **STOP** in the ground station sends the arm home and keeps it there.
 To quit: `docker stop -t 60 arm-servo` (the arm steps home, then torque is

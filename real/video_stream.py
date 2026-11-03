@@ -20,6 +20,7 @@ Standard library + OpenCV only (no Flask needed on the robot computer).
 
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cv2
@@ -28,9 +29,13 @@ BOUNDARY = b"frame"
 
 
 class MjpegServer:
-    def __init__(self, port, quality=70, max_width=960, host="0.0.0.0"):
+    def __init__(self, port, quality=70, max_width=960, max_fps=None, host="0.0.0.0"):
+        """max_fps: publish() takes at most this many frames a second (None: all);
+        with quality and max_width, it sets the stream's bit rate and encoding cost."""
         self.quality = quality
         self.max_width = max_width
+        self._min_dt = 1.0 / max_fps if max_fps else 0.0
+        self._t_next = 0.0                       # publish() takes no frame before this (monotonic)
         self._cond = threading.Condition()
         self._frame, self._frame_id = None, 0   # newest published frame (raw)
         self._jpeg, self._jpeg_id = None, 0     # newest encoded frame, same id as its raw frame
@@ -61,10 +66,13 @@ class MjpegServer:
         threading.Thread(target=self._encode_loop, daemon=True).start()
 
     def publish(self, frame):
-        """Offer the newest frame (BGR). Cheap: a copy only while a client is connected."""
+        """Offer the newest frame (BGR). Cheap: a copy only while a client is connected,
+        and at most max_fps a second."""
+        now = time.monotonic()
         with self._cond:
-            if self._clients == 0 or self._closed:
+            if self._clients == 0 or self._closed or now < self._t_next:
                 return
+            self._t_next = max(self._t_next, now - self._min_dt) + self._min_dt
             self._frame = frame.copy()
             self._frame_id += 1
             self._cond.notify_all()

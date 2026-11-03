@@ -33,4 +33,4 @@ COPY tools tools
 # calibration/ is per arm and per camera mount: compose.yaml mounts it from the host.
 
 ENV PYTHONUNBUFFERED=1
-CMD ["python", "-m", "real.rod_servo", "--remote", "udp:5005", "--video-out", "raw:5600", "--display", "none"]
+CMD ["python", "-m", "real.rod_servo", "--remote", "udp:5005", "--stream-port", "8080", "--display", "none"]

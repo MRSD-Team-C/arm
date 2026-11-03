@@ -653,6 +653,11 @@ def main():
     g.add_argument("--remote", metavar="SPEC", default=None, help="ground station link, e.g. udp:5005")
     g.add_argument("--link-timeout-s", type=float, default=3.0)
     g.add_argument("--stream-port", type=int, default=None, help="MJPEG video at http://<host>:PORT/stream.mjpg")
+    g.add_argument("--stream-width", type=int, default=640, help="MJPEG frame width (px; height to scale)")
+    g.add_argument("--stream-quality", type=int, default=60, help="MJPEG JPEG quality (0-100)")
+    g.add_argument("--stream-fps", type=float, default=15.0,
+                   help="MJPEG frames per second at most. 640 px, quality 60, 15 fps is ~3 Mbit/s; over "
+                        "Herelink's IP link (~17 Mbit/s measured) 960 px, 70, 26 fps took 11 Mbit/s and ~0.6 core")
     g.add_argument("--video-out", metavar="raw:PORT", default=None, help="raw BGRx frames for tools/hdmi_out.sh")
     g.add_argument("--display", choices=("window", "none"),
                    default="window" if os.environ.get("DISPLAY") else "none")
@@ -702,7 +707,8 @@ def main():
     q_home = np.radians([home[f"{motor(j)}.pos"] for j in names]) + off if home else None
 
     link = open_command_link(args.remote, args.link_timeout_s) if args.remote else None
-    streamer = MjpegServer(args.stream_port) if args.stream_port else None
+    streamer = (MjpegServer(args.stream_port, quality=args.stream_quality, max_width=args.stream_width,
+                            max_fps=args.stream_fps) if args.stream_port else None)
     raw_out = RawFrameServer(raw_port) if raw_port else None
     trigger = trigger_from_args(args.mavlink, args) if args.mavlink else None
 

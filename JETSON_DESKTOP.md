@@ -1,6 +1,12 @@
 # Jetson desktop on a virtual screen (AnyDesk without taking the Herelink video)
 
-> ⚠️ **Not working yet (tested 2026-11-02).** With the config below Xorg loads
+> **Not needed any more (2026-11-02):** the arm's video now goes to the ground
+> station over Herelink's IP link (`rod_servo --stream-port 8080`, see README),
+> not out of the DisplayPort, so the desktop and AnyDesk can run at any time.
+> Keep this only for the HDMI route (`--video-out raw:5600` + `hdmi_out.sh`), or
+> to **Revert** a Jetson that still has the dummy config.
+>
+> ⚠️ **Not working (tested 2026-11-02).** With the config below Xorg loads
 > the dummy driver, but at startup it still opens the DRM devices through
 > systemd-logind (`/var/log/Xorg.0.log`: "got fd for /dev/dri/card0 ... falling
 > back to .../13800000.display/drm/card1"). `nvdrmvideosink` then fails with
