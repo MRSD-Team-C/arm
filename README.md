@@ -395,6 +395,10 @@ docker compose run -d --name arm-servo --rm servo
 docker logs -f arm-servo                   # optional; a "perf:" line every 5 s
 ```
 
+If AnyDesk is used on the Jetson, its desktop takes the DisplayPort and the
+ground station shows it instead of the arm: `JETSON_DESKTOP.md` moves the desktop
+to a virtual screen (and back).
+
 `servo` runs `real.rod_servo`: click a point of the tag board in the ground
 station and the rod holds 5 mm off it. With the leader arm on the laptop
 (`--leader-port`), START then TELEOP makes the arm follow it: its wrist roll
