@@ -1,0 +1,115 @@
+{
+  "frame": "reference tag: origin at its center, +X toward the aux tag, +Y up the page, +Z out of the paper",
+  "tag_family": "tag36h11",
+  "tag_size_m": 0.0376,
+  "ref_id": 0,
+  "aux_id": 1,
+  "aux_in_ref_m": [
+    0.12219999999999999,
+    0.0,
+    0.0
+  ],
+  "spacing_m": 0.0564,
+  "circle_diameter_m": 0.037599999999999995,
+  "circles": [
+    {
+      "i": -1,
+      "j": -1,
+      "xyz_m": [
+        -0.0564,
+        -0.0564,
+        0.0
+      ]
+    },
+    {
+      "i": 0,
+      "j": -1,
+      "xyz_m": [
+        0.0,
+        -0.0564,
+        0.0
+      ]
+    },
+    {
+      "i": 1,
+      "j": -1,
+      "xyz_m": [
+        0.0564,
+        -0.0564,
+        0.0
+      ]
+    },
+    {
+      "i": 2,
+      "j": -1,
+      "xyz_m": [
+        0.1128,
+        -0.0564,
+        0.0
+      ]
+    },
+    {
+      "i": 3,
+      "j": -1,
+      "xyz_m": [
+        0.1692,
+        -0.0564,
+        0.0
+      ]
+    },
+    {
+      "i": -1,
+      "j": -2,
+      "xyz_m": [
+        -0.0564,
+        -0.1128,
+        0.0
+      ]
+    },
+    {
+      "i": 0,
+      "j": -2,
+      "xyz_m": [
+        0.0,
+        -0.1128,
+        0.0
+      ]
+    },
+    {
+      "i": 1,
+      "j": -2,
+      "xyz_m": [
+        0.0564,
+        -0.1128,
+        0.0
+      ]
+    },
+    {
+      "i": 2,
+      "j": -2,
+      "xyz_m": [
+        0.1128,
+        -0.1128,
+        0.0
+      ]
+    },
+    {
+      "i": 3,
+      "j": -2,
+      "xyz_m": [
+        0.1692,
+        -0.1128,
+        0.0
+      ]
+    }
+  ],
+  "print": {
+    "note": "sizes above are as printed: tag_size_m from the measured tag, the layout scaled by the bar",
+    "design_tag_mm": 40.0,
+    "measured_tag_mm": 37.6,
+    "design_bar_mm": 100.0,
+    "measured_bar_mm": 94.0,
+    "tag_scale": 0.9400000000000001,
+    "layout_scale": 0.94
+  }
+}
