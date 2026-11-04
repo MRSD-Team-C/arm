@@ -27,22 +27,21 @@ Controls: buttons under the video (grayed out while they would be refused).
                clicking, and keep it still while the arm aligns.
   AUTO         (in teleop) back to targets: the arm holds, then returns home
                unless a circle is picked (STOP sends it home now)
-  #1 #2 ...    follow that circle (one button per circle the robot sees)
-  RELEASE      drop the target (the arm holds, then returns home; still started)
-  RESET WALL   drop the wall estimate and re-acquire it
+  RELEASE      drop the target and return home now, still started: sent as STOP
+               then START (a plain release makes the robot hold for its
+               --home-after-s first)
   QUIT         quit the ground station only (also q / Esc) -- the robot stops
                (target released, arm home) once it stops hearing heartbeats
                (--link-timeout-s)
-  click on the video   follow the circle under the cursor (the robot picks the
-               nearest circle and draws it thick green: that is the confirmation)
-  sliders      (real.tag_servo only; grayed out otherwise) the target grid's
-               spacing, acceptance radius and size, sent when the mouse button
-               is let go. They show the robot's values, so a refused change
-               snaps back: spacing is locked while targets are queued.
+  click on the video   follow the board point under the cursor -- or the circle
+               within 40 px of it (rod_servo); the nearest circle (visual_servo,
+               tag_servo). The robot draws the target: that is the confirmation.
+               Not while the video is stale: the robot would pick from what it
+               sees now, not from the frozen picture
 
 The status lines under the buttons show the link (age of the last status from
-the robot), whether the arm is started, the followed and visible IDs, and the
-last command's outcome ("not started": START first; "rc stop": the RC switch
+the robot), whether the arm is started, its path (with the followed target's
+number) and wall, and the last command's outcome ("not started": START first; "rc stop": the RC switch
 says stop; "no leader arm data": the robot hears no leader frames). With
 --leader-port, the leader arm's angles are streamed to the robot all the time
 (~30 Hz; the robot uses them only in teleop), and the third line shows them.
@@ -68,11 +67,7 @@ LEADER_PORT = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B7A001385-if00"
 UI_W = 1280          # bar layout width in px; scaled to the video's width
 BTN_H, BTN_PAD = 44, 10   # button row: button height, padding around and between buttons
 LINE_H = 26          # status text line height
-SLIDER_H = 36        # slider row height
-BAR_H = BTN_H + 2 * BTN_PAD + SLIDER_H + 3 * LINE_H + 6   # buttons + sliders + 3 status lines
-# real.tag_servo's grid sliders: (status / command field, label, min, max); the ranges
-# match remote_link.GRID_FIELDS
-GRID_SLIDERS = (("spacing_mm", "spacing", 1, 300), ("radius_mm", "radius", 0, 100), ("half", "grid", 0, 8))
+BAR_H = BTN_H + 2 * BTN_PAD + 3 * LINE_H + 6   # buttons + 3 status lines
 LINK_STALE_S = 2.0   # status older than this: show the link as lost
 VIDEO_STALE_S = 1.0  # newest video frame older than this: show it as stale
 
@@ -136,7 +131,14 @@ def _alert_banner(img, alert):
 
 
 def _text(img, s, org, color, scale=0.55, thick=1):
-    cv2.putText(img, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), thick + 3, cv2.LINE_AA)
+    # The black outline is the same text shifted around, not a thicker stroke: OpenCV 5
+    # draws thickness >= 2 in a wider bold face, so the two would drift apart.
+    r = max(1, round(2.5 * scale))
+    for dx in (-r, 0, r):
+        for dy in (-r, 0, r):
+            if dx or dy:
+                cv2.putText(img, s, (org[0] + dx, org[1] + dy), cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), thick,
+                            cv2.LINE_AA)
     cv2.putText(img, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color, thick, cv2.LINE_AA)
 
 
@@ -169,34 +171,6 @@ def _draw_buttons(bar, buttons, k, pressed=None):
               (255, 255, 255) if b["enabled"] else (150, 150, 150), scale, thick)
 
 
-def _draw_sliders(bar, sliders, y, k):
-    """Draw `sliders` (dicts: label, lo, hi, value or None, text, enabled) side by side
-    in a row starting at bar row y, sized for its width (k = width / UI_W). Sets each
-    slider's "track" (x0, x1, y0, y1) in bar pixels."""
-    pad, h = round(BTN_PAD * k), round(SLIDER_H * k)
-    w = (bar.shape[1] - pad) // len(sliders)
-    scale, thick, line = 0.55 * k, max(1, round(k)), max(2, round(4 * k))
-    cy, text_y = y + h // 2, y + h // 2 + round(6 * k)
-    for n, s in enumerate(sliders):
-        x = pad + n * w
-        color = (255, 255, 255) if s["enabled"] else (130, 130, 130)
-        x0, x1 = x + round(80 * k), x + w - round(160 * k)
-        s["track"] = (x0, x1, y, y + h)
-        _text(bar, s["label"], (x, text_y), color, scale, thick)
-        cv2.line(bar, (x0, cy), (x1, cy), (80, 80, 80), line)
-        if s["value"] is not None:
-            xv = round(x0 + (s["value"] - s["lo"]) / (s["hi"] - s["lo"]) * (x1 - x0))
-            cv2.line(bar, (x0, cy), (xv, cy), (0, 170, 255) if s["enabled"] else (110, 110, 110), line)
-            cv2.circle(bar, (xv, cy), round(9 * k), color, -1, cv2.LINE_AA)
-        _text(bar, s["text"], (x1 + round(16 * k), text_y), color, scale, thick)
-
-
-def _slider_value(s, x):
-    """The slider's value at bar column x, clamped to its range."""
-    x0, x1 = s["track"][:2]
-    return round(s["lo"] + min(max((x - x0) / (x1 - x0), 0.0), 1.0) * (s["hi"] - s["lo"]))
-
-
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--video", default=VIDEO,
@@ -226,11 +200,9 @@ def main():
     # size: video (w, h) shown, None while there is none; click: (x, y, t) of the last click
     # on the video; last: (seq, label) of the last command; buttons: this frame's, with
     # their rects; bar_y: top of the bar in the window; pressed: (label, t) of the last
-    # button clicked; quit: the QUIT button was clicked; sliders: this frame's grid
-    # sliders, with their tracks; drag: [field, value] of the slider being dragged;
-    # grid_sent: field -> (value, seq) of the last grid command per slider
-    ui = dict(size=None, click=None, last=None, buttons=[], bar_y=None, pressed=None, quit=False,
-              sliders=[], drag=None, grid_sent={})
+    # button clicked; quit: the QUIT button was clicked; stale: the video is stale (clicks
+    # on it are not sent)
+    ui = dict(size=None, click=None, last=None, buttons=[], bar_y=None, pressed=None, quit=False, stale=False)
 
     def send(op, label, **fields):
         seq = link.send(op, **fields)
@@ -238,23 +210,9 @@ def main():
         return seq
 
     def on_mouse(event, x, y, flags, param):
-        if ui["drag"] is not None:  # a slider follows the mouse until the button is let go
-            s = next((s for s in ui["sliders"] if s["field"] == ui["drag"][0]), None)
-            if s is not None and event in (cv2.EVENT_MOUSEMOVE, cv2.EVENT_LBUTTONUP):
-                ui["drag"][1] = _slider_value(s, x)
-            if event == cv2.EVENT_LBUTTONUP:
-                field, value = ui["drag"]
-                ui["drag"] = None
-                ui["grid_sent"][field] = (value, send("grid", f"grid {field} {value}", **{field: value}))
-            return
         if event != cv2.EVENT_LBUTTONDOWN:
             return
         if ui["bar_y"] is not None and y >= ui["bar_y"]:
-            for s in ui["sliders"]:
-                x0, x1, y0, y1 = s["track"]
-                if s["enabled"] and x0 - 12 <= x <= x1 + 12 and y0 <= y - ui["bar_y"] < y1:
-                    ui["drag"] = [s["field"], _slider_value(s, x)]
-                    return
             for b in ui["buttons"]:
                 x0, y0, x1, y1 = b["rect"]
                 if x0 <= x < x1 and y0 <= y - ui["bar_y"] < y1 and b["enabled"]:
@@ -264,7 +222,9 @@ def main():
         if ui["size"] is None:
             return
         w, h = ui["size"]
-        if 0 <= x < w and 0 <= y < h:
+        if 0 <= x < w and 0 <= y < h and ui["stale"]:
+            ui["last"] = (None, "click ignored: the video is stale")
+        elif 0 <= x < w and 0 <= y < h:
             ui["click"] = (x, y, time.time())
             send("select_at", f"click ({x}, {y})", u=x / w, v=y / h)
 
@@ -287,7 +247,8 @@ def main():
             else:
                 frame = frame.copy()
                 ui["size"] = (frame.shape[1], frame.shape[0])
-                if now - t_frame > VIDEO_STALE_S:
+                ui["stale"] = now - t_frame > VIDEO_STALE_S
+                if ui["stale"]:
                     _text(frame, f"VIDEO STALE ({now - t_frame:.1f} s)", (10, frame.shape[0] - 15),
                           (0, 0, 255), 0.8)
             if ui["click"] is not None and now - ui["click"][2] < 1.0:
@@ -307,8 +268,6 @@ def main():
             leader_ok = (streamer is not None and streamer.error is None and streamer.t is not None
                          and now - streamer.t <= 0.5)
             sel = st.get("selected")
-            visible = set(st.get("visible") or [])
-            ids = sorted(visible | ({sel} if sel is not None else set()))
             buttons = [
                 dict(label="START", color=(0, 140, 0), enabled=True, active=started,
                      action=lambda: send("start", "start")),
@@ -319,42 +278,17 @@ def main():
                 dict(label="TELEOP" if streamer is not None else "TELEOP (no leader)", color=(150, 110, 0),
                      enabled=started and leader_ok, active=False,
                      action=lambda: send("mode", "teleop", mode="teleop")),
-                # the followed circle while out of view: "#2 ?", gray
-                *[dict(label=f"#{i}" if i in visible else f"#{i} ?",
-                       color=(0, 110, 0) if i in visible else (90, 90, 90),
-                       enabled=started and not teleop_on, active=i == sel,
-                       action=lambda i=i: send("select_id", f"select #{i}", id=i))
-                  for i in ids],
                 dict(label="RELEASE", color=(90, 90, 90), enabled=sel is not None, active=False,
-                     action=lambda: send("release", "release")),
+                     action=lambda: (send("stop", "stop"), send("start", "release + home"))),
                 dict(label="QUIT", color=(60, 60, 60), enabled=True, active=False, action=quit_,
                      right=True),
-                dict(label="RESET WALL", color=(90, 90, 90), enabled=bool(st), active=False,
-                     action=lambda: send("reset_wall", "reset wall"), right=True),
             ]
             pressed = ui["pressed"][0] if ui["pressed"] and now - ui["pressed"][1] < 0.2 else None
             _draw_buttons(bar, buttons, k, pressed)
             ui["buttons"], ui["bar_y"] = buttons, frame.shape[0]
 
-            # --- grid sliders: only real.tag_servo reports a grid. Each shows the value
-            # being dragged, then the one sent until it is acked, then the robot's.
-            grid = st.get("grid")
-            sliders = []
-            for field, label, lo, hi in GRID_SLIDERS:
-                sent = ui["grid_sent"].get(field)
-                value = (ui["drag"][1] if ui["drag"] is not None and ui["drag"][0] == field else
-                         sent[0] if sent is not None and sent[1] in link.pending() else
-                         grid.get(field) if grid else None)
-                locked = field == "spacing_mm" and bool(grid and grid.get("locked"))
-                text = ("--" if value is None else f"{2 * value + 1}x{2 * value + 1}" if field == "half"
-                        else f"{value} mm") + (" locked" if locked else "")
-                sliders.append(dict(field=field, label=label, lo=lo, hi=hi, value=value, text=text,
-                                    enabled=bool(grid) and not locked))
-            _draw_sliders(bar, sliders, round((BTN_H + 2 * BTN_PAD) * k), k)
-            ui["sliders"] = sliders
-
             # --- status lines
-            y0, scale, thick = round((BTN_H + 2 * BTN_PAD + SLIDER_H) * k), 0.55 * k, max(1, round(k))
+            y0, scale, thick = round((BTN_H + 2 * BTN_PAD) * k), 0.55 * k, max(1, round(k))
 
             def line(i, s, color):
                 _text(bar, s, (round(10 * k), y0 + round((i * LINE_H + 18) * k)), color, scale, thick)
@@ -363,7 +297,7 @@ def main():
                 line1, color1 = f"link: no status from {args.link} yet", (0, 0, 255)
             elif age > LINK_STALE_S:
                 line1, color1 = f"link: LOST (last status {age:.1f} s ago)", (0, 0, 255)
-            else:  # the selected / visible circles are on the # buttons
+            else:  # the followed target's number is in the path
                 arm = ("RC STOP" if status.get("rc") == "stop" else
                        f"TELEOP ({status.get('teleop')}, max err {status.get('teleop_err')} deg)"
                        if status.get("mode") == "teleop" else
@@ -377,9 +311,9 @@ def main():
             if ui["last"] is not None:
                 seq, label = ui["last"]
                 result = link.results.get(seq, "sent..." if seq in link.pending() else "?")
-                last = f"last: {label} -> {result}"
+                last = f"last: {label}" if seq is None else f"last: {label} -> {result}"
             else:
-                last = "START, then click a circle (on the video or its # button) to follow it"
+                last = "START, then click any point on the board to follow it (near a circle: the circle)"
             line(1, last, (255, 255, 255))
             if streamer is None:
                 line3, color3 = "leader arm: none (--leader-port for teleop)", (160, 160, 160)

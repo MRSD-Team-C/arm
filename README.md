@@ -226,10 +226,8 @@ and visible IDs, and the result of each command.
 | STOP | release the target and return home now |
 | TELEOP | the arm follows the leader arm (needs `--leader-port`; only while started) |
 | AUTO | (in teleop) back to targets: the arm holds, then returns home unless a circle is picked |
-| `#1`, `#2`, ... | follow that circle (one button per visible circle; only while started) |
-| click on the video | follow the circle under the cursor (only while started) |
-| RELEASE | release the target (the arm holds, then returns home; still started) |
-| RESET WALL | drop the wall estimate and re-acquire it |
+| click on the video | follow the circle under the cursor (only while started; not while the video is stale) |
+| RELEASE | release the target and return home now; still started (sent as STOP then START) |
 | QUIT (or `q` / `Esc`) | quit the ground station (the robot stops, see below) |
 
 **Teleop (leader arm).** Plug the SO-101 leader arm into the operator's
@@ -330,12 +328,11 @@ while the arm holds and waits for the plan.
 The tag plane is the wall for `so101.wall_collision`, and the transit follows
 the board when it moves. During the approach and contact the line is frozen:
 if the board moves more than `--abort-m`, the arm backs out and tries again.
-On the ground station the `#` buttons are the queued targets (`#n` moves it to
-the front). **RELEASE** clears the queue, **STOP** clears it and goes home,
-and **TELEOP** and the RC trigger work as above. In the window, `u` removes
-the last target and `c` clears all. The ground station's sliders set the
-spacing, radius and grid size like the window's trackbars. Spacing is locked
-while targets are queued.
+On the ground station a click queues a target too; **RELEASE** clears the
+queue, **STOP** clears it and goes home, and **TELEOP** and the RC trigger work
+as above. In the window, `u` removes
+the last target and `c` clears all; the spacing, radius and grid size are set
+with the window's trackbars.
 
 **Troubleshooting (`tools/`)**
 
@@ -414,9 +411,9 @@ desktop with that window. gdm and AnyDesk keep running (don't stop gdm or use
 station and the rod holds 5 mm off it. With the leader arm on the laptop
 (`--leader-port`), START then TELEOP makes the arm follow it: its wrist roll
 turns B, its gripper handle tilts the rod (half open = straight); AUTO hands
-back (hold, then home). No wall avoidance in teleop. The grid sliders are
-refused. The old gripper-arm scripts (`visual_servo`,
-`tag_servo`) have no service: they would drive servo 6 as a gripper.
+back (hold, then home). No wall avoidance in teleop. The old gripper-arm
+scripts (`visual_servo`, `tag_servo`) have no service: they would drive servo 6
+as a gripper.
 
 The service runs rod_servo under `real.arm_guard`: whatever stops it -- the
 ground station link, STOP or the RC switch, `docker stop`, an error in its loop
