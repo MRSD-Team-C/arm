@@ -130,7 +130,7 @@ SETTLED_AFTER_S = 0.7      # at contact: log where the arm's readings put the ro
 FOLLOW_PERIOD_S = 0.2      # at contact: re-aim at a moving target at most this often (the arm moves 0.5 deg a tick)
 FOLLOW_IK_ITERS = 30       # a follow is one IK solve from the command...
 FOLLOW_MAX_JOINT_DEG = 15.0  # ...moving no joint more than this, else a Cartesian line (plan_line)
-RETARGET_MAX_JOINT_DEG = 20.0  # transit: a re-aimed contact / pre-contact pose this close to the planned one
+RETARGET_MAX_JOINT_DEG = 30.0  # transit: a re-aimed contact / pre-contact pose this close to the planned one
 ALERT_S = 10.0             # how long the ground station shows "can't plan to ..." after a target is given up
 STARTUP_BEAT_S = 90.0      # real.arm_guard: startup (home, camera, planner) may take this long without a heartbeat
 SHUTDOWN_BEAT_S = 90.0     # and the way home at the end (30 s of back-out at most, then the steps home)
@@ -169,8 +169,8 @@ class Params:
     clearance_m: float = 0.03
     tip_clearance_m: float = 0.001
     max_angle_deg: float = 5.0
-    replan_m: float = 0.01
-    replan_deg: float = 3.0
+    replan_m: float = 0.02
+    replan_deg: float = 5.0
     follow_m: float = 0.002
     follow_deg: float = 1.0
     jump_m: float = 0.03
@@ -474,14 +474,19 @@ class RodSequencer:
         """The transit onto a moved target without a fresh plan: the contact and the
         pre-contact pose solved again by local IK from the planned ones (no branch flips:
         no joint more than RETARGET_MAX_JOINT_DEG), then from the command straight to the
-        new pre-contact pose in joint space, wall-checked. Waypoints, or None."""
+        new pre-contact pose in joint space, wall-checked. Waypoints, or None.
+
+        Accepted as plan_contact accepts a plan: the rod within --max-angle-deg of the
+        normal at the contact only. The pre-contact pose may aim worse (plan_contact's
+        comes off a line back out, unchecked; near the joint limits 7-16 deg is common):
+        held to 5 deg there too, these re-aims failed on 28 of 28 replans logged live."""
         if self.q_contact is None:
             return None
         poses = []
-        for q0, d in ((self.q_contact, self.p.contact_offset_m), (self.q_pre, self.p.standoff_m)):
+        for q0, d, aimed in ((self.q_contact, self.p.contact_offset_m, True), (self.q_pre, self.p.standoff_m, False)):
             q, ok, _, angle = ik_approach(self.chain, point + d * n, -n, q0=q0, restarts=1, pose_seed=False,
                                           max_iters=FOLLOW_IK_ITERS)
-            if (not ok or math.degrees(angle) > self.p.max_angle_deg
+            if (not ok or (aimed and math.degrees(angle) > self.p.max_angle_deg)
                     or np.max(np.abs(q - q0)) > math.radians(RETARGET_MAX_JOINT_DEG)):
                 return None
             poses.append((q, angle))
@@ -877,8 +882,10 @@ def main():
     g.add_argument("--clearance", type=float, default=0.03, help="arm body to the wall (m)")
     g.add_argument("--tip-clearance", type=float, default=0.001,
                    help="rod face to the depth wall (m); below --contact-offset to allow for depth noise")
-    g.add_argument("--replan-m", type=float, default=0.01, help="replan the transit when the target moves more")
-    g.add_argument("--replan-deg", type=float, default=3.0)
+    g.add_argument("--replan-m", type=float, default=0.02,
+                   help="transit: stop and replan when the target moved more and re-aiming it failed (below "
+                        "this the arm keeps on, and the final straight approach goes to the latest point)")
+    g.add_argument("--replan-deg", type=float, default=5.0)
     g.add_argument("--follow-m", type=float, default=0.002, help="at contact: follow moves larger than this")
     g.add_argument("--follow-deg", type=float, default=1.0)
     g.add_argument("--jump-m", type=float, default=0.03, help="at contact: back out and replan on a bigger jump")
@@ -1527,7 +1534,7 @@ class _SlowPlanner:
 def _retarget_self_test(chain, q_home, R0, t0, k, x):
     """A board shaking all the time (+-15 mm and +-10 mm at 0.5 and 0.8 Hz, +-2 deg) and plans
     taking 1.5 s: re-aimed on the move the arm reaches the contact without stopping to
-    replan; replanning on every move (the old way) it keeps stopping."""
+    replan; replanning past 1 cm / 3 deg instead (the old way) it keeps stopping."""
     from so101.ik import axis_angle_to_matrix
     from so101.wall_collision import Wall
 
@@ -1539,7 +1546,9 @@ def _retarget_self_test(chain, q_home, R0, t0, k, x):
     out = {}
     for retarget in (True, False):
         logs = []
-        seq = RodSequencer(chain, Params(home_after_s=1e9), q_home, planner=_SlowPlanner(45), log=logs.append)
+        # the old way: no re-aim, and replanning past 1 cm / 3 deg
+        params = Params(home_after_s=1e9) if retarget else Params(home_after_s=1e9, replan_m=0.01, replan_deg=3.0)
+        seq = RodSequencer(chain, params, q_home, planner=_SlowPlanner(45), log=logs.append)
         if not retarget:
             seq._retarget = lambda point, n: None
         target, q, t_reach, wall = Target(1, x, "(1,-1)"), q_home.copy(), None, None

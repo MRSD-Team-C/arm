@@ -87,7 +87,7 @@ goes straight in to the contact offset, follows the board while it moves,
 backs out on a jump. A target moving on the way there is re-aimed without
 stopping (local IK, ~5 ms, at most every 0.2 s); the arm only stops to replan
 (the terminal's "target moved -- replanning", 1-3 s) when that fails and the
-target moved more than `--replan-m` / `--replan-deg` (1 cm / 3 deg). Board out of view: holds, then backs out and steps home
+target moved more than `--replan-m` / `--replan-deg` (2 cm / 5 deg). Board out of view: holds, then backs out and steps home
 after 3 s. The target and the contact distance are taken on the depth wall;
 the tags only place the point within it.
 
