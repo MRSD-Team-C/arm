@@ -24,7 +24,8 @@ from so101.wall_collision import ArmCollisionModel, plan_line, plan_to_joints
 
 CALIB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "calibration")
 CALIB_PATH = os.path.join(CALIB_DIR, "tag_robot_calibration.json")
-BOARD_PATH = os.path.join(CALIB_DIR, "tag_board.json")
+BOARD_PATH = os.path.join(CALIB_DIR, "tag_board.json")            # the calibration board
+TARGET_BOARD_PATH = os.path.join(CALIB_DIR, "target_board.json")  # real.rod_servo's (tools.make_tag_board --target)
 ARM_PORT = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B7A000362-if00"
 PORT = ARM_PORT if os.path.exists(ARM_PORT) else "/dev/ttyACM0"
 ROBOT_ID = "my_awesome_follower_arm"

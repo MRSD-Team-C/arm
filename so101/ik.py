@@ -170,12 +170,8 @@ class Chain:
     def jacobian(self, q):
         """6 x dof geometric Jacobian [linear; angular] in the base frame."""
         T, axes, origins = self.fk(q, frames=True)
-        p = T[:3, 3]
-        J = np.zeros((6, self.dof))
-        for i in range(self.dof):
-            J[:3, i] = np.cross(axes[i], p - origins[i])
-            J[3:, i] = axes[i]
-        return J
+        # One cross product for all joints: np.cross has a high per-call cost on 3-vectors.
+        return np.vstack([np.cross(axes, T[:3, 3] - origins).T, axes.T])
 
 
 # ----------------------------------------------------------------------- IK
