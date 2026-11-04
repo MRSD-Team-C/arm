@@ -2,7 +2,8 @@
 
   Calibration     calibration/tag_robot_calibration.json (real/calibrate_tag_robot.py):
                   camera -> base, tag scale k, rod lengths D and L, and joint zero
-                  offsets, applied in software: model angle = servo reading + offset
+                  offsets, applied in software: model angle = servo reading + offset;
+                  depth_ahead_m: the base's distance to what the camera sees ahead
   plan_contact    wall-safe path to a perpendicular contact pose: IK with the rod's
                   spare DOF pulled to ROD_Q_REST, straight approach along the normal,
                   transit around the wall (so101.wall_collision)
@@ -79,6 +80,24 @@ class Calibration:
         lo, hi = chain.lower.copy(), chain.upper.copy()
         chain.lower, chain.upper = np.maximum(lo, lo + off), np.minimum(hi, hi + off)
         return chain, off, lo, hi
+
+    def depth_ahead_m(self, depth_m):
+        """The arm base's distance to what the camera sees straight ahead, from the depth
+        alone (no tags, no plane fit): the median depth of the image's central third
+        (depth_m in metres, 0 = no reading), along the optical axis, less the base's own
+        depth -- the base-to-wall distance for a wall facing the camera. The median
+        looks past the arm while it covers less than half of that region. A few
+        thousand pixels: no real cost.
+
+        0.0 where that region has almost no readings: closer than the D435's minimum
+        range (~0.2 m at 848x480) or the lens covered -- or, less likely, nothing
+        within its range at all (open sky)."""
+        h, w = depth_m.shape
+        roi = depth_m[h // 3:2 * h // 3:4, w // 3:2 * w // 3:4]
+        z = roi[roi > 0]
+        if z.size < roi.size // 5:
+            return 0.0
+        return float(np.median(z)) - float(self.to_cam_metric(np.zeros(3))[2])
 
 
 def plan_contact(chain, model, q_start, point, n, offset, standoff, max_angle_deg, prefix=(), min_line=0.01):

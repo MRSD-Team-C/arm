@@ -1278,8 +1278,9 @@ def main():
                     selected=target.n if target is not None else None,
                     target_visible=frame is not None, visible=[target.n] if target is not None and frame else [],
                     plan="teleop" if mode == "teleop" else seq.describe(), wall=wall is not None,
-                    # for the ground station's "too close" warning only (tools.measure_wall_distance)
-                    wall_dist_m=None if wall is None else round(float(wall.distance(np.zeros(3))), 3),
+                    # for the ground station's "too close" warning only (tools.measure_wall_distance):
+                    # from the depth alone, so it doesn't need the board or the wall estimate
+                    ahead_m=None if (a := calib.depth_ahead_m(depth_m)) is None else round(a, 3),
                     started=started, rc="off" if trigger is None else "ok" if rc_ok else "stop",
                     mode=mode, teleop=(teleop.state if teleop_engaged else "backing out first")
                     if mode == "teleop" else None,

@@ -1,15 +1,20 @@
-"""Measure how far the wall is from the arm, the way rod_servo sees it: for the
+"""Measure how far the wall is from the arm, the way rod_servo reports it: for the
 ground station's "too close" warning (NEAR_WALL_M in real/ground_station.py).
 
-The wall is fit from the D435 depth as in rod_servo (so101.wall_collision
-.WallTracker, acquired through the tag board, then tracked); the distance is
-from the arm's base origin to that plane, perpendicular -- the wall_dist_m
-rod_servo sends the ground station. Put the camera (the drone) at the closest
-distance that is still fine, the board in view, and read it off; on quit the
-median of the last few seconds is printed as the line to paste.
+The distance is rod_servo's ahead_m (Calibration.depth_ahead_m): from the depth
+alone, the median depth of the image's central third along the optical axis,
+less the arm base's own depth -- no tags needed. Where the board is in view, the
+wall fit through it (so101.wall_collision.WallTracker, as in rod_servo) is
+printed too: its perpendicular distance from the base, for comparison (the two
+agree for a wall facing the camera). Put the camera (the drone) at the closest
+distance that is still fine, the wall in the middle of the view, and read it off;
+on quit the median of the last few seconds is printed as the line to paste.
+Frames with no depth in the middle (closer than the camera's minimum range,
+~0.2 m, or the lens covered: ahead_m 0, which the ground station warns about
+too) are shown but left out of it.
 
-rod_servo must not be running (it holds the camera). The arm is not used: its
-own depth points are not masked out, so keep it out of the way (at home).
+rod_servo must not be running (it holds the camera). The arm is not used: keep
+it out of the middle of the view (at home).
 
     conda activate lerobot
     python -m tools.measure_wall_distance            # q / Esc / Ctrl-C to stop
@@ -61,7 +66,7 @@ def main():
     if args.display == "window":
         cv2.namedWindow(WIN, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
 
-    recent = deque()   # (time, distance m)
+    recent = deque()   # (time, ahead m, wall m or None)
     t0 = t_print = time.time()
     try:
         while not args.seconds or time.time() - t0 < args.seconds:
@@ -72,23 +77,26 @@ def main():
             color = np.asanyarray(color_frame.get_data()).copy()
             depth_m = np.asanyarray(depth_frame.get_data()).astype(np.float32) * depth_scale
             now = time.time()
+            ahead = calib.depth_ahead_m(depth_m)
             bp = board_pose(detector.detect(color, intr), corners, intr, K)
             anchor = calib.to_cam_metric(calib.to_base(bp[1])) if bp is not None else None   # the board's origin
             wall = tracker.update(depth_to_points(depth_m, depth_intr, stride=5) @ depth_R + depth_t, anchor)
-            dist = float(wall.distance(np.zeros(3))) if wall is not None else None
-            if dist is not None:
-                recent.append((now, dist))
+            wall_m = float(wall.distance(np.zeros(3))) if wall is not None else None
+            if ahead:
+                recent.append((now, ahead, wall_m))
             while recent and now - recent[0][0] > KEEP_S:
                 recent.popleft()
 
-            text = ("no wall yet: show the board" if dist is None else
-                    f"wall {dist:.3f} m from the arm base" + ("" if bp is not None else " (board not seen)"))
+            text = ("no depth ahead: too close, or covered" if not ahead else f"ahead {ahead:.3f} m from the arm base") + (
+                f"   (wall fit {wall_m:.3f} m)" if wall_m is not None else "")
             if now - t_print >= 0.5:
                 t_print = now
                 print(text, flush=True)
             if args.display == "window":
-                for c, w in (((0, 0, 0), 5), ((0, 255, 255) if dist is not None else (0, 0, 255), 2)):
-                    cv2.putText(color, text, (20, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.0, c, w, cv2.LINE_AA)
+                h, w = color.shape[:2]
+                cv2.rectangle(color, (w // 3, h // 3), (2 * w // 3, 2 * h // 3), (0, 255, 255), 2)  # ahead's region
+                for c, t in (((0, 0, 0), 5), ((0, 255, 255) if ahead else (0, 0, 255), 2)):
+                    cv2.putText(color, text, (20, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.9, c, t, cv2.LINE_AA)
                 cv2.imshow(WIN, color)
                 if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
                     break
@@ -100,12 +108,13 @@ def main():
             cv2.destroyAllWindows()
 
     if not recent:
-        print("no wall measured -- the board must be in view to acquire it")
+        print("nothing measured -- is the wall in the middle of the view, farther than ~0.2 m from the camera?")
         return 1
-    d = np.array([x for _, x in recent])
-    print(f"\nlast {KEEP_S:.0f} s: median {np.median(d):.3f} m (min {d.min():.3f}, max {d.max():.3f}, "
-          f"{len(d)} frames)")
-    print(f"for real/ground_station.py:  NEAR_WALL_M = {np.median(d):.3f}")
+    a = np.array([x for _, x, _ in recent])
+    wm = [x for _, _, x in recent if x is not None]
+    print(f"\nlast {KEEP_S:.0f} s: ahead median {np.median(a):.3f} m (min {a.min():.3f}, max {a.max():.3f}, "
+          f"{len(a)} frames)" + (f"; wall fit median {np.median(wm):.3f} m" if wm else ""))
+    print(f"for real/ground_station.py:  NEAR_WALL_M = {np.median(a):.3f}")
     return 0
 
 

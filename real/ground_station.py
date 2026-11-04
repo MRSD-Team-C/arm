@@ -70,9 +70,10 @@ LINE_H = 26          # status text line height
 BAR_H = BTN_H + 2 * BTN_PAD + 3 * LINE_H + 6   # buttons + 3 status lines
 LINK_STALE_S = 2.0   # status older than this: show the link as lost
 VIDEO_STALE_S = 1.0  # newest video frame older than this: show it as stale
-# The arm's base this close to the wall (m; rod_servo's wall_dist_m, perpendicular): the
-# "TOO CLOSE" banner -- a warning only, the robot does nothing about it. Measured with
-# tools/measure_wall_distance.py. None: no warning.
+# What the camera sees ahead this close to the arm's base (m; rod_servo's ahead_m, from the
+# depth alone, Calibration.depth_ahead_m; 0 = no depth there: closer than the camera's
+# minimum range, or the lens covered): the "TOO CLOSE" banner -- a warning only, the
+# robot does nothing about it. Measured with tools/measure_wall_distance.py. None: no warning.
 NEAR_WALL_M = 0.301
 
 
@@ -267,10 +268,11 @@ def main():
             fresh = link.status_time is not None and now - link.status_time < LINK_STALE_S
             alert = status.get("alert") if status and fresh else None
             y_banner = _alert_banner(frame, alert) if alert else 0
-            # --- the wall closer than NEAR_WALL_M: a warning under it, nothing else changes
-            dist = status.get("wall_dist_m") if status and fresh else None
+            # --- closer than NEAR_WALL_M ahead: a warning under it, nothing else changes
+            dist = status.get("ahead_m") if status and fresh else None
             if NEAR_WALL_M is not None and dist is not None and dist < NEAR_WALL_M:
-                _banner(frame, [f"TOO CLOSE  wall {dist:.2f} m from the arm (limit {NEAR_WALL_M:.2f} m)",
+                _banner(frame, [f"TOO CLOSE  {dist:.2f} m ahead of the arm (limit {NEAR_WALL_M:.2f} m)" if dist > 0
+                                else "TOO CLOSE  no depth ahead: closer than the camera's range, or the lens covered",
                                 "move away from the wall manually"], y_banner, (0, 110, 230))
 
             # --- buttons, enabled from the robot's latest status
@@ -318,8 +320,9 @@ def main():
                        if status.get("mode") == "teleop" else
                        "STARTED" if status.get("started") else "STOPPED (START to start)")
                 line1 = (f"link: ok  |  ARM: {arm}  |  path: {status.get('plan')}  |  "
-                         "wall: " + (f"{status['wall_dist_m']:.2f} m" if status.get("wall_dist_m") is not None
-                                     else "yes" if status.get("wall") else "no"))
+                         f"wall: {'yes' if status.get('wall') else 'no'}"
+                         + ("" if status.get("ahead_m") is None else "  |  ahead: no depth" if status["ahead_m"] <= 0
+                            else f"  |  ahead: {status['ahead_m']:.2f} m"))
                 color1 = ((0, 0, 255) if status.get("rc") == "stop" else
                           (255, 255, 0) if status.get("mode") == "teleop" else
                           (0, 255, 0) if status.get("started") else (0, 165, 255))
