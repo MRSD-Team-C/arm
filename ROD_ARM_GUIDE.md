@@ -16,8 +16,7 @@ conda activate lerobot     # every command below
 | Motor calibration file | lerobot loads `~/.cache/huggingface/lerobot/calibration/robots/so_follower/my_awesome_follower_arm.json`; `calibration/lerobot/` is the backup. Keep them identical, or `connect()` writes the stale one back to the servos. Never rerun the full lerobot calibrate (joints 1-4 would stop matching the URDF). |
 | Rod length | `L` = servo A's axis to the rod's face, in `models/so101_rod.urdf` (`rod_tip_joint` origin z, and the `rod_link` cylinder). Now **75 mm**. Change it there first if the rod changes, then recalibrate. |
 | Home pose | Torque off, pose the arm by hand clear of everything, wrist_roll near -90 deg: `python -m real.save_home_pose`. Redo after remounting the arm. |
-| Calibration board | `calibration/tag_board.pdf` (13 circles around the tags), glued flat to something rigid (glass, acrylic, aluminium). If reprinted: `python -m tools.check_tag_board_print`, and if the tag size differs, `python -m tools.make_tag_board --measured-tag-mm <tag> --measured-bar-mm <bar>`. Used only for calibration (and `hover_test`). |
-| Target board | `calibration/target_board.pdf` (`python -m tools.make_tag_board --target`): the same 40 mm tags 130 mm apart, on the top row; below them 2 rows of 5 circles (i = -1..3, j = -1, -2), 60 mm grid, 40 mm across with the 10 mm face ring. This is what `rod_servo` works on. Print at 100 % ("actual size"), measure the tags and the 100 mm bar; if they differ, `python -m tools.make_tag_board --target --measured-tag-mm <tag> --measured-bar-mm <bar>` (rewrites only `target_board.json`). |
+| Board | `calibration/target_board.pdf` (`python -m tools.make_tag_board --target`): two 40 mm tags 130 mm apart on the top row; below them 2 rows of 5 circles (i = -1..3, j = -1, -2), 60 mm grid, 40 mm across with the 10 mm face ring. The same print is used for calibration, `hover_test` and `rod_servo`; glue it flat to something rigid (glass, acrylic, aluminium). Print at 100 % ("actual size"), measure the tags and the 100 mm bar; if they differ, `python -m tools.make_tag_board --target --measured-tag-mm <tag> --measured-bar-mm <bar>` (rewrites only `target_board.json`). The current print is at 0.94: 37.6 mm tags. The older 13-circle `tag_board.pdf` still works with `--board calibration/tag_board.json`. |
 | Camera | D435 on a USB 3 port (USB 2 can't run the color + depth modes). |
 
 ## 2. Calibration (camera -> base, joint zero offsets)
@@ -35,7 +34,7 @@ circle you will touch, press the rod's face **flat** on it covering the inner
 ring, hold still, SPACE. `u` undoes, `q` saves and quits.
 
 - Board fixed (clamped), not hand-held; both tags in view where possible.
-- Cover all 13 circles, 2-3 wrist poses each (rod_tilt both ways, wrist_roll varied).
+- Cover all 10 circles, 2-3 wrist poses each (rod_tilt both ways, wrist_roll varied).
 - 3-4 board poses: flat, tilted ~30 deg two ways, near, far.
 - The screen numbers captures from 1 (#26 = file index 25).
 - **Close the collector before editing `tag_calibration_points.json` by hand**: on
@@ -54,7 +53,8 @@ python -m real.calibrate_tag_robot --fix len --no-save --exclude 25 49   # try l
 - `--exclude` takes the indices of the fit table's `#` column (0-based, as in the
   file). A capture far above the rest (tens of mm, flagged `<--`) usually had the
   wrong circle clicked.
-- Expect position rms ~6 mm, LOO ~6 mm, axis ~4 deg (2026-11-03: 5.9 / 6.3 / 4.1).
+- Expect position rms ~4-6 mm, LOO ~5-6 mm, axis ~4-6 deg (2026-11-04, target board,
+  56 captures less #21: 4.3 / 4.6 / 5.6). A capture that saw one tag only is the usual outlier.
 
 **Check**:
 
@@ -71,9 +71,9 @@ python -m real.rod_servo --remote udp:5005 --display none         # with real.gr
 python -m real.arm_guard -- --remote udp:5005 --display none      # same, home even if rod_servo crashes
 ```
 
-It reads `calibration/target_board.json` (`--board` for another layout). The
-calibration needn't be redone for it: k is the camera's, so it carries over as long
-as each board's JSON gives its own tags as printed.
+It reads `calibration/target_board.json`, the board the calibration is collected
+on (`--board` for another layout; k is the camera's, so a calibration carries over
+to another board as long as each board's JSON gives its own tags as printed).
 
 Window controls: click a circle or board point = target; `0` / `r` release;
 `w` drop and re-acquire the wall; Esc back out, go home, quit.

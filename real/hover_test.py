@@ -1,7 +1,7 @@
 """Hover test of the camera->base calibration (real/calibrate_tag_robot.py,
 calibration/tag_robot_calibration.json) on the rod arm.
 
-Click a circle on the tag board (calibration/tag_board.json): the board pose
+Click a circle on the tag board (calibration/target_board.json, --board): the board pose
 is frozen (mean of the last second, two-tag frames preferred) and a path is
 planned from the current pose and drawn. g moves the rod there: a wall-safe
 transit to --standoff-mm out along the board normal, then straight in along
@@ -163,6 +163,7 @@ def draw_rod(img, intr, calib, chain, q, color):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--calib", default=CALIB_PATH)
+    ap.add_argument("--board", default=BOARD_PATH, help="the board's layout (tools.make_tag_board)")
     ap.add_argument("--height-mm", type=float, default=20.0, help="hover height above the circle")
     ap.add_argument("--standoff-mm", type=float, default=60.0, help="where the straight approach starts")
     ap.add_argument("--clearance", type=float, default=0.03, help="arm body <-> board plane, m")
@@ -175,11 +176,11 @@ def main():
     if args.release:
         return release_torque()
 
-    board = json.load(open(BOARD_PATH))
+    board = json.load(open(args.board))
     calib = Calibration(args.calib)
     if abs(calib.tag_size_m - board["tag_size_m"]) > 1e-6:
         raise SystemExit(f"{args.calib} was fit with {calib.tag_size_m * 1e3:.2f} mm tags, "
-                         f"{BOARD_PATH} says {board['tag_size_m'] * 1e3:.2f} mm")
+                         f"{args.board} says {board['tag_size_m'] * 1e3:.2f} mm")
     chain, off, lo, hi = calib.chain()
     names = chain.names
     print(f"calibration: {calib.summary}")

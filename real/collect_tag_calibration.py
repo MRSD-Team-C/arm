@@ -2,10 +2,13 @@
 camera->base transform together with the rod arm's kinematics
 (real/calibrate_tag_robot.py).
 
-Print calibration/tag_board.pdf (tools/make_tag_board.py) at 100 % and glue
-it to something rigid and flat. Torque is released so the arm can be moved
-by hand. Click the circle you are about to touch, press the rod's flat face
-flush onto it, centered on the 10 mm inner ring, hold still and press SPACE.
+The board is the visual servo's target board, calibration/target_board.pdf
+(tools/make_tag_board.py --target; --board for another, e.g. the older
+calibration/tag_board.json), so calibration and operation see the same print.
+Its JSON must give the tags and circles as printed (--measured-tag-mm /
+--measured-bar-mm). Glue it to something rigid and flat. Torque is
+released so the arm can be moved by hand. Click the circle you are about to
+touch, press the rod's flat face flush onto it, centered on the 10 mm inner ring, hold still and press SPACE.
 Over FRAMES frames each capture records:
   - the board pose in the camera frame, from the corners of whichever tags
     are visible at their printed positions (both tags: steadier)
@@ -46,7 +49,7 @@ from so101.ik import Chain, ROD_TIP_LINK, ROD_URDF
 PORT = "/dev/ttyACM0"
 ROBOT_ID = "my_awesome_follower_arm"
 CALIB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "calibration")
-BOARD_PATH = os.path.join(CALIB_DIR, "tag_board.json")
+BOARD_PATH = os.path.join(CALIB_DIR, "target_board.json")
 OUT_PATH = os.path.join(CALIB_DIR, "tag_calibration_points.json")
 
 WIN = "Tag-board calibration capture"
@@ -54,6 +57,7 @@ FRAMES = 10            # per capture, ~0.3 s
 MAX_Q_STD_DEG = 0.3    # stillness during a capture
 MAX_T_STD_M = 0.001
 CLICK_PX = 40
+FACE_M = 0.010         # each circle's inner ring, the rod's face (tools.make_tag_board FACE_MM), before print scaling
 
 
 def tag_corners(board):
@@ -120,12 +124,15 @@ def summarize(buf, circle, names, board):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--fresh", action="store_true", help="start a new point file (the old one is kept as .bak)")
+    ap.add_argument("--board", default=BOARD_PATH, help="the board's layout (tools.make_tag_board)")
     args = ap.parse_args()
 
-    board = json.load(open(BOARD_PATH))
+    board = json.load(open(args.board))
+    print(f"board {os.path.basename(args.board)}: tag {board['tag_size_m'] * 1e3:.1f} mm, {len(board['circles'])} circles")
     corners = tag_corners(board)
     circles = board["circles"]
     circle_pts = np.array([c["xyz_m"] for c in circles])
+    face_r = FACE_M * board.get("print", {}).get("layout_scale", 1.0) / 2   # the ring to align the face on
     chain = Chain(ROD_URDF, tip=ROD_TIP_LINK)
 
     points = []
@@ -135,7 +142,7 @@ def main():
         else:
             old = json.load(open(OUT_PATH))
             if old.get("board") != board:
-                raise SystemExit(f"{OUT_PATH} was collected with a different {BOARD_PATH} (tag size or layout); "
+                raise SystemExit(f"{OUT_PATH} was collected with a different board than {args.board} (tag size or layout); "
                                  "its board poses would not match. Use --fresh, or restore that board file.")
             points = old["points"]
     print(f"{len(points)} captures so far")
@@ -193,6 +200,7 @@ def main():
                 R, t, err, ids = pose
                 state["uv"] = uv = project_points(intr, circle_pts @ R.T + t)
                 edge = project_points(intr, (circle_pts + [board["circle_diameter_m"] / 2, 0, 0]) @ R.T + t)
+                ring = project_points(intr, (circle_pts + [face_r, 0, 0]) @ R.T + t)
                 counts = {}
                 for p in points:
                     counts[(p["i"], p["j"])] = counts.get((p["i"], p["j"]), 0) + 1
@@ -200,9 +208,13 @@ def main():
                     if not np.all(np.isfinite(uv[k])):
                         continue
                     r = max(4, int(np.linalg.norm(edge[k] - uv[k])))
+                    r_face = max(2, int(round(np.linalg.norm(ring[k] - uv[k]))))
                     sel = k == state["selected"]
-                    cv2.circle(color, tuple(np.round(uv[k]).astype(int)), r, (255, 0, 255) if sel else (255, 200, 0),
-                               3 if sel else 1, cv2.LINE_AA)
+                    col = (255, 0, 255) if sel else (255, 200, 0)
+                    center = tuple(np.round(uv[k]).astype(int))
+                    cv2.circle(color, center, r, col, 1, cv2.LINE_AA)                      # outer circle: which one
+                    cv2.circle(color, center, r_face, col, 2 if sel else 1, cv2.LINE_AA)   # inner ring: align the face
+                    cv2.circle(color, center, 1, col, -1)                                  # the point that is fit
                     n = counts.get((c["i"], c["j"]), 0)
                     cv2.putText(color, f"{c['i']},{c['j']}" + (f" x{n}" if n else ""),
                                 tuple(np.round(uv[k] + [r + 2, r + 2]).astype(int)),
