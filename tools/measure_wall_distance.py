@@ -1,0 +1,113 @@
+"""Measure how far the wall is from the arm, the way rod_servo sees it: for the
+ground station's "too close" warning (NEAR_WALL_M in real/ground_station.py).
+
+The wall is fit from the D435 depth as in rod_servo (so101.wall_collision
+.WallTracker, acquired through the tag board, then tracked); the distance is
+from the arm's base origin to that plane, perpendicular -- the wall_dist_m
+rod_servo sends the ground station. Put the camera (the drone) at the closest
+distance that is still fine, the board in view, and read it off; on quit the
+median of the last few seconds is printed as the line to paste.
+
+rod_servo must not be running (it holds the camera). The arm is not used: its
+own depth points are not masked out, so keep it out of the way (at home).
+
+    conda activate lerobot
+    python -m tools.measure_wall_distance            # q / Esc / Ctrl-C to stop
+    python -m tools.measure_wall_distance --display none --seconds 5
+"""
+
+import argparse
+import json
+import os
+import time
+from collections import deque
+
+import cv2
+import numpy as np
+
+from real.rod_common import CALIB_PATH, TARGET_BOARD_PATH, Calibration
+
+WIN = "Wall distance"
+KEEP_S = 3.0   # the printed result: median over this many last seconds
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--calib", default=CALIB_PATH)
+    p.add_argument("--board", default=TARGET_BOARD_PATH, help="the board's layout, as rod_servo --board")
+    p.add_argument("--seconds", type=float, default=0.0, help="stop after this long (0: on q / Esc / Ctrl-C)")
+    p.add_argument("--display", choices=("window", "none"),
+                   default="window" if os.environ.get("DISPLAY") else "none")
+    args = p.parse_args()
+
+    import pyrealsense2 as rs
+
+    from real.collect_tag_calibration import board_pose, tag_corners
+    from so101.apriltag_grid import AprilTagDetector, camera_matrix
+    from so101.camera_config import start_camera
+    from so101.wall_collision import WallTracker, depth_to_points
+
+    board = json.load(open(args.board))
+    calib = Calibration(args.calib)
+    pipeline, _, intr, depth_scale = start_camera()
+    depth_profile = pipeline.get_active_profile().get_stream(rs.stream.depth).as_video_stream_profile()
+    depth_intr = depth_profile.get_intrinsics()
+    ex = depth_profile.get_extrinsics_to(pipeline.get_active_profile().get_stream(rs.stream.color))
+    depth_R, depth_t = np.array(ex.rotation).reshape(3, 3), np.array(ex.translation)  # p_color = p @ R + t
+    K = camera_matrix(intr)
+    detector = AprilTagDetector(board["tag_size_m"])
+    corners = tag_corners(board)
+    tracker = WallTracker(calib.R, calib.t)
+    if args.display == "window":
+        cv2.namedWindow(WIN, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+
+    recent = deque()   # (time, distance m)
+    t0 = t_print = time.time()
+    try:
+        while not args.seconds or time.time() - t0 < args.seconds:
+            frames = pipeline.wait_for_frames(5000)
+            color_frame, depth_frame = frames.get_color_frame(), frames.get_depth_frame()
+            if not color_frame or not depth_frame:
+                continue
+            color = np.asanyarray(color_frame.get_data()).copy()
+            depth_m = np.asanyarray(depth_frame.get_data()).astype(np.float32) * depth_scale
+            now = time.time()
+            bp = board_pose(detector.detect(color, intr), corners, intr, K)
+            anchor = calib.to_cam_metric(calib.to_base(bp[1])) if bp is not None else None   # the board's origin
+            wall = tracker.update(depth_to_points(depth_m, depth_intr, stride=5) @ depth_R + depth_t, anchor)
+            dist = float(wall.distance(np.zeros(3))) if wall is not None else None
+            if dist is not None:
+                recent.append((now, dist))
+            while recent and now - recent[0][0] > KEEP_S:
+                recent.popleft()
+
+            text = ("no wall yet: show the board" if dist is None else
+                    f"wall {dist:.3f} m from the arm base" + ("" if bp is not None else " (board not seen)"))
+            if now - t_print >= 0.5:
+                t_print = now
+                print(text, flush=True)
+            if args.display == "window":
+                for c, w in (((0, 0, 0), 5), ((0, 255, 255) if dist is not None else (0, 0, 255), 2)):
+                    cv2.putText(color, text, (20, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.0, c, w, cv2.LINE_AA)
+                cv2.imshow(WIN, color)
+                if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
+                    break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        pipeline.stop()
+        if args.display == "window":
+            cv2.destroyAllWindows()
+
+    if not recent:
+        print("no wall measured -- the board must be in view to acquire it")
+        return 1
+    d = np.array([x for _, x in recent])
+    print(f"\nlast {KEEP_S:.0f} s: median {np.median(d):.3f} m (min {d.min():.3f}, max {d.max():.3f}, "
+          f"{len(d)} frames)")
+    print(f"for real/ground_station.py:  NEAR_WALL_M = {np.median(d):.3f}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
