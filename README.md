@@ -418,6 +418,13 @@ back (hold, then home). No wall avoidance in teleop. The grid sliders are
 refused. The old gripper-arm scripts (`visual_servo`,
 `tag_servo`) have no service: they would drive servo 6 as a gripper.
 
+The service runs rod_servo under `real.arm_guard`: whatever stops it -- the
+ground station link, STOP or the RC switch, `docker stop`, an error in its loop
+(the camera gone), a plan that hangs -- the arm backs out of the wall and steps
+home; when rod_servo itself crashes or hangs (no heartbeat for 10 s), the guard
+kills it and brings the arm home itself. Only the motor bus gone (USB, power)
+leaves the servos holding their last command.
+
 **Home pose (rod arm, once per mount).** `calibration/home_pose.json` is per
 setup and not in git. With the arm on its mount, turn it by hand (torque off)
 to a pose clear of everything, wrist_roll near -90 deg (inside -95..+5), and

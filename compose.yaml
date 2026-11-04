@@ -14,7 +14,7 @@
 #   docker compose run --rm servo python -m real.save_home_pose   # once: rod-arm home (torque off)
 #   docker compose run -d --name arm-servo --rm servo            # start
 #   docker logs -f arm-servo      # optional: watch the output
-#   docker stop -t 60 arm-servo   # the arm backs out, steps home, then torque is released
+#   docker stop -t 150 arm-servo  # the arm backs out, steps home, then torque is released
 services:
   servo:
     image: so101-servo
@@ -23,7 +23,7 @@ services:
     # explicitly start the arm after its separate hardware is connected.
     restart: "no"
     init: true
-    stop_grace_period: 60s  # time for the arm to step home on SIGTERM
+    stop_grace_period: 150s  # time for the arm to step home on SIGTERM (arm_guard's too, if rod_servo hangs)
     network_mode: host      # ground station UDP, localhost video, MAVLink over UDP
     # The RealSense goes through V4L2 (/dev/video*) and USB, and re-enumerates when
     # replugged; the serial ports are named by the host. Mounting /dev with
@@ -39,5 +39,6 @@ services:
       - ./logs:/app/logs                # plan logs (--plan-log)
       # LeRobot's motor calibration, where every script looks for it by default
       - ./calibration/lerobot:/root/.cache/huggingface/lerobot/calibration/robots/so_follower
-    command: [python, -m, real.rod_servo, --remote, "udp:5005", --h264-port, "5600", --stream-port, "8080",
+    # real.arm_guard runs rod_servo and brings the arm home if it crashes or hangs.
+    command: [python, -m, real.arm_guard, --, --remote, "udp:5005", --h264-port, "5600", --stream-port, "8080",
               --display, none, --plan-log, logs]
