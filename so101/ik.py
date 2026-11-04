@@ -255,9 +255,13 @@ def ik_approach(
 
     q0 is tried first, then (pose_seed) a least-squares pose-IK solution; further
     attempts (up to `restarts` total) use random seeds within the joint limits,
-    and with q_rest each seed is tried again with its rest joints at rest.
-    Among converged attempts the smallest angle wins, and among those within
-    0.5 deg the one nearest q_rest. For small steps along a path, pass q0 with
+    and with q_rest each seed is tried again, right after it, with its rest joints
+    at rest. Among converged attempts the smallest angle wins, and among those
+    within 0.5 deg the one nearest q_rest. The attempts stop early once the best
+    answer has been found again: aimed within 0.5 deg and within 1 deg of q_rest;
+    or aimed and two attempts within 0.5 deg of the best rest distance (the spare
+    DOF can't get nearer q_rest there); or not aimed, but three converged attempts
+    within 0.1 deg of the best angle. For small steps along a path, pass q0 with
     restarts=1 and pose_seed=False to stay on the same branch.
 
     Returns (q, converged, position_error_m, angle_rad): converged means the
@@ -280,7 +284,8 @@ def ik_approach(
     if rest is not None:
         # Self-motion branches meet only at singularities, which the null-space
         # pull cannot cross: also try every seed with its rest joints at rest.
-        starts += [np.where(np.isnan(rest), s, rest) for s in starts]
+        # Each right after its seed, so both branches come up before an early stop.
+        starts = [s2 for s in starts for s2 in (s, np.where(np.isnan(rest), s, rest))]
 
     def rest_cost(q):
         return 0.0 if rest is None else float(np.nansum(np.abs(q - rest)))
@@ -289,13 +294,20 @@ def ik_approach(
         aimed = res[1] and res[3] < np.radians(0.5)
         return (not res[1], not aimed, rest_cost(res[0]) if aimed else res[3])
 
-    best = None
+    best, keys = None, []
     for start in starts:
         res = _ik_approach_single(chain, target, a, axis, start, damping, max_iters, tol, step_limit,
                                   q_rest=q_rest, rest_gain=rest_gain)
-        if best is None or key(res) < key(best):
+        keys.append(key(res))
+        if best is None or keys[-1] < key(best):
             best = res
-        if not key(best)[1] and rest_cost(best[0]) < np.radians(1.0):
+        unconverged, unaimed, cost = key(best)
+        # Stop once the best answer comes up again: further seeds land on it too
+        # (measured on logged contact plans: same outcomes, < 2 deg off).
+        if not unaimed and (cost < np.radians(1.0)
+                            or sum(not k[1] and k[2] <= cost + np.radians(0.5) for k in keys) >= 2):
+            break
+        if unaimed and not unconverged and sum(not k[0] and k[2] <= cost + np.radians(0.1) for k in keys) >= 3:
             break
     return best
 

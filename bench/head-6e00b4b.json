@@ -1,0 +1,456 @@
+{
+ "info": {
+  "label": "head-6e00b4b",
+  "git": "6e00b4b",
+  "host": "cheny-Latitude-3420",
+  "arch": "x86_64",
+  "cpu": "11th Gen Intel(R) Core(TM) i7-1165G7 @ 2.80GHz",
+  "pinned_cpu": 1,
+  "python": "3.12.14",
+  "numpy": "2.2.6",
+  "openblas_threads": "1",
+  "repeats": 3,
+  "time": "2026-11-03T21:43:48",
+  "total_s": 11.466597286009346,
+  "source": [
+   "bench/scenarios.jsonl"
+  ]
+ },
+ "scenarios": [
+  {
+   "name": "b15 home->(1,0)",
+   "times_s": [
+    0.09189047799736727,
+    0.09888328799934243,
+    0.09362343900284031
+   ],
+   "median_s": 0.09362343900284031,
+   "result": {
+    "ok": true,
+    "kind": "direct",
+    "angle_deg": 0.0,
+    "q_contact_deg": [
+     -6.84,
+     46.15,
+     15.96,
+     -57.06,
+     -90.0,
+     -6.72
+    ],
+    "waypoints": 12
+   },
+   "counts": {
+    "fk": 682,
+    "jacobian": 298,
+    "ik_solve": 12,
+    "ik_approach_solve": 10,
+    "wall_check": 74
+   },
+   "live_s": null
+  },
+  {
+   "name": "b1 home->(-1,1)",
+   "times_s": [
+    0.08402323100017384,
+    0.08412111999859917,
+    0.08337964699967415
+   ],
+   "median_s": 0.08402323100017384,
+   "result": {
+    "ok": true,
+    "kind": "direct",
+    "angle_deg": 0.0,
+    "q_contact_deg": [
+     -22.87,
+     1.08,
+     62.29,
+     -59.23,
+     -90.0,
+     -26.45
+    ],
+    "waypoints": 12
+   },
+   "counts": {
+    "fk": 573,
+    "jacobian": 246,
+    "ik_solve": 12,
+    "ik_approach_solve": 10,
+    "wall_check": 69
+   },
+   "live_s": null
+  },
+  {
+   "name": "b40 home->(0,1)",
+   "times_s": [
+    0.09107284499987145,
+    0.09165413099981379,
+    0.09148808800091501
+   ],
+   "median_s": 0.09148808800091501,
+   "result": {
+    "ok": true,
+    "kind": "direct",
+    "angle_deg": 0.0,
+    "q_contact_deg": [
+     -8.04,
+     41.54,
+     25.15,
+     -83.92,
+     -90.0,
+     -26.54
+    ],
+    "waypoints": 12
+   },
+   "counts": {
+    "fk": 562,
+    "jacobian": 243,
+    "ik_solve": 11,
+    "ik_approach_solve": 10,
+    "wall_check": 64
+   },
+   "live_s": null
+  },
+  {
+   "name": "b40 home->(2,1)",
+   "times_s": [
+    0.20550847399863414,
+    0.2160566540005675,
+    0.20269248600016
+   ],
+   "median_s": 0.20550847399863414,
+   "result": {
+    "ok": true,
+    "kind": "direct",
+    "angle_deg": 0.07,
+    "q_contact_deg": [
+     13.79,
+     39.97,
+     39.67,
+     -95.0,
+     -89.85,
+     -5.57
+    ],
+    "waypoints": 12
+   },
+   "counts": {
+    "fk": 1081,
+    "jacobian": 479,
+    "ik_solve": 12,
+    "ik_approach_solve": 10,
+    "wall_check": 111
+   },
+   "live_s": null
+  },
+  {
+   "name": "b1 home->(0,1)",
+   "times_s": [
+    0.2872340569992957,
+    0.2873191670005326,
+    0.2873957550000341
+   ],
+   "median_s": 0.2873191670005326,
+   "result": {
+    "ok": true,
+    "kind": "direct",
+    "angle_deg": 0.0,
+    "q_contact_deg": [
+     -10.1,
+     -2.83,
+     71.8,
+     -65.15,
+     -90.0,
+     -13.72
+    ],
+    "waypoints": 14
+   },
+   "counts": {
+    "fk": 2218,
+    "jacobian": 1054,
+    "ik_solve": 17,
+    "ik_approach_solve": 15,
+    "wall_check": 93
+   },
+   "live_s": null
+  },
+  {
+   "name": "b36 home->(-1,1)",
+   "times_s": [
+    0.6393707110000832,
+    0.5856753110019781,
+    0.5834713179974642
+   ],
+   "median_s": 0.5856753110019781,
+   "result": {
+    "ok": true,
+    "kind": "direct",
+    "angle_deg": 0.0,
+    "q_contact_deg": [
+     -29.06,
+     -9.15,
+     80.45,
+     -69.79,
+     -90.0,
+     -11.49
+    ],
+    "waypoints": 18
+   },
+   "counts": {
+    "fk": 4261,
+    "jacobian": 2034,
+    "ik_solve": 27,
+    "ik_approach_solve": 25,
+    "wall_check": 166
+   },
+   "live_s": null
+  },
+  {
+   "name": "b29 home->(0,-1)",
+   "times_s": [
+    1.3346124710005824,
+    1.33324791600171,
+    1.3717447189992527
+   ],
+   "median_s": 1.3346124710005824,
+   "result": {
+    "ok": true,
+    "kind": "direct",
+    "angle_deg": 0.31,
+    "q_contact_deg": [
+     -11.5,
+     98.8,
+     -24.79,
+     -45.46,
+     -22.44,
+     -35.0
+    ],
+    "waypoints": 13
+   },
+   "counts": {
+    "fk": 5964,
+    "jacobian": 2905,
+    "ik_solve": 28,
+    "ik_approach_solve": 26,
+    "wall_check": 126
+   },
+   "live_s": null
+  },
+  {
+   "name": "b40 home->(3,-1)",
+   "times_s": [
+    1.5632228430004034,
+    1.5681900849995145,
+    1.5719312860019272
+   ],
+   "median_s": 1.5681900849995145,
+   "result": {
+    "ok": true,
+    "kind": "direct",
+    "angle_deg": 1.42,
+    "q_contact_deg": [
+     22.83,
+     98.8,
+     -26.17,
+     -86.31,
+     -95.0,
+     3.26
+    ],
+    "waypoints": 14
+   },
+   "counts": {
+    "fk": 6823,
+    "jacobian": 3328,
+    "ik_solve": 32,
+    "ik_approach_solve": 30,
+    "wall_check": 135
+   },
+   "live_s": null
+  },
+  {
+   "name": "b1 home->(1,0)",
+   "times_s": [
+    1.6897768759990868,
+    1.6896993970003678,
+    1.6810135470004752
+   ],
+   "median_s": 1.6896993970003678,
+   "result": {
+    "ok": true,
+    "kind": "direct",
+    "angle_deg": 0.25,
+    "q_contact_deg": [
+     3.3,
+     37.82,
+     65.0,
+     -95.0,
+     -8.3,
+     -4.12
+    ],
+    "waypoints": 12
+   },
+   "counts": {
+    "fk": 6819,
+    "jacobian": 3337,
+    "ik_solve": 27,
+    "ik_approach_solve": 25,
+    "wall_check": 118
+   },
+   "live_s": null
+  },
+  {
+   "name": "b36 home->(-1,0)",
+   "times_s": [
+    1.7497288909980853,
+    1.7713600110000698,
+    1.7740605180006241
+   ],
+   "median_s": 1.7713600110000698,
+   "result": {
+    "ok": true,
+    "kind": "direct",
+    "angle_deg": 0.4,
+    "q_contact_deg": [
+     -28.75,
+     32.09,
+     71.26,
+     -95.0,
+     -60.75,
+     -13.09
+    ],
+    "waypoints": 13
+   },
+   "counts": {
+    "fk": 7566,
+    "jacobian": 3719,
+    "ik_solve": 29,
+    "ik_approach_solve": 27,
+    "wall_check": 99
+   },
+   "live_s": null
+  },
+  {
+   "name": "b40 (0,1)->(1,0)",
+   "times_s": [
+    0.11375757999849156,
+    0.11459287199977553,
+    0.11469793700234732
+   ],
+   "median_s": 0.11459287199977553,
+   "result": {
+    "ok": true,
+    "kind": "direct",
+    "angle_deg": 0.0,
+    "q_contact_deg": [
+     2.08,
+     67.37,
+     10.11,
+     -93.55,
+     -90.0,
+     -16.85
+    ],
+    "waypoints": 12
+   },
+   "counts": {
+    "fk": 642,
+    "jacobian": 274,
+    "ik_solve": 11,
+    "ik_approach_solve": 10,
+    "wall_check": 82
+   },
+   "live_s": null
+  },
+  {
+   "name": "b36 (1,1)->(0,1)",
+   "times_s": [
+    0.10009453400198254,
+    0.101072245000978,
+    0.09877448000042932
+   ],
+   "median_s": 0.10009453400198254,
+   "result": {
+    "ok": true,
+    "kind": "direct",
+    "angle_deg": 0.0,
+    "q_contact_deg": [
+     -13.51,
+     -12.36,
+     82.34,
+     -68.49,
+     -90.0,
+     4.05
+    ],
+    "waypoints": 5
+   },
+   "counts": {
+    "fk": 756,
+    "jacobian": 363,
+    "ik_solve": 6,
+    "ik_approach_solve": 4,
+    "wall_check": 24
+   },
+   "live_s": null
+  },
+  {
+   "name": "b1 home->(2,-1)",
+   "times_s": [
+    1.0342953969993687,
+    1.0338921229995321,
+    1.0317703069995332
+   ],
+   "median_s": 1.0338921229995321,
+   "result": {
+    "ok": false,
+    "why": "the rod only gets within 9.0 deg of the normal there"
+   },
+   "counts": {
+    "fk": 4258,
+    "jacobian": 2121,
+    "ik_solve": 18,
+    "ik_approach_solve": 16,
+    "wall_check": 0
+   },
+   "live_s": null
+  },
+  {
+   "name": "b29 home->(3,-1)",
+   "times_s": [
+    0.8970040959975449,
+    0.8987375100005011,
+    0.901197528000921
+   ],
+   "median_s": 0.8987375100005011,
+   "result": {
+    "ok": false,
+    "why": "the rod only gets within 18.7 deg of the normal there"
+   },
+   "counts": {
+    "fk": 3776,
+    "jacobian": 1880,
+    "ik_solve": 18,
+    "ik_approach_solve": 16,
+    "wall_check": 0
+   },
+   "live_s": null
+  },
+  {
+   "name": "b1 home->far",
+   "times_s": [
+    1.6022355960012646,
+    1.6077805730019463,
+    1.6165059100021608
+   ],
+   "median_s": 1.6077805730019463,
+   "result": {
+    "ok": false,
+    "why": "out of reach (439 mm short)"
+   },
+   "counts": {
+    "fk": 8416,
+    "jacobian": 4200,
+    "ik_solve": 18,
+    "ik_approach_solve": 16,
+    "wall_check": 0
+   },
+   "live_s": null
+  }
+ ]
+}
