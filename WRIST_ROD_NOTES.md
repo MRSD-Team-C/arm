@@ -16,7 +16,7 @@ The SO-101 follower's gripper was removed. The old gripper servo (**A** below) i
 **Geometry**
 - A's axis is **perpendicular to and intersects** B's axis, at a point on B's axis extended outward (away from the base).
 - **D = 120 mm**: from the wrist_flex axis to A's axis, along B's axis (in the model B's axis passes exactly through the wrist_flex axis).
-- Rod **diameter 10 mm**. **L = 42 mm**: from A's axis to the rod's top face.
+- Rod **diameter 10 mm**. **L = 75 mm**: from A's axis to the rod's top face (42 mm until the rod was lengthened by 33 mm, 2026-11-03).
 - At A = 0 the rod is collinear with B's axis ("straight").
 - Tip frame `rod_tip_link`: origin at the center of the rod's top face, **+Z outward along the rod** (= −wall normal at contact), the same convention as `apriltag_grid.py`'s "tool +Z points into the surface".
 
@@ -70,7 +70,7 @@ The original `so101_new_calib.urdf` is kept unchanged for the old scripts. Chang
 - `wrist_roll`: the old gripper's zero offset `0.0487` in its rpy set to 0; limits [−95°, +5°].
 - `gripper_link`: fixed jaw removed; servo A uses the STS3215 mesh at its new place, with the midpoint of its axis on B's axis; the bracket is a placeholder box.
 - New joint `rod_tilt`: origin (0, 0, −0.0589) (= 120 − 61.1 mm), `axis="0 1 0"`, limits ±85°.
-- New `rod_link` (Ø10 × 42 mm cylinder) and `rod_tip_link` (at (0, 0, −0.042), rpy (0, π, 0)).
+- New `rod_link` (Ø10 × 75 mm cylinder) and `rod_tip_link` (at (0, 0, −0.075), rpy (0, π, 0)).
 - Removed: the moving jaw, the `gripper` joint and `gripper_frame_link`.
 - Masses are estimates (A + bracket 65 g, rod 10 g); they only affect simulation.
 
@@ -101,7 +101,7 @@ The original `so101_new_calib.urdf` is kept unchanged for the old scripts. Chang
 ### Driver: [real/rod_follower.py](real/rod_follower.py)
 - `SO101RodFollower`: reads and commands servo 6 in **degrees**. The motor keeps its name `gripper`, so the calibration file and the leader stay unchanged.
 - `read_q(robot, joints)` / `action(joints, q)`: convert between URDF joint names (e.g. `rod_tilt`, radians) and motor names (degrees).
-- lerobot's 50% torque cap on servo 6 is kept (at L = 42 mm, roughly 30+ N of push).
+- lerobot's 50% torque cap on servo 6 is kept (at L = 42 mm, roughly 30+ N of push; ~17 N at L = 75 mm).
 
 ### Joint-slider test: [real/joint_sliders.py](real/joint_sliders.py)
 - tkinter: 6 sliders and a 3D stick-figure arm. Blue is the slider target, orange the measured real arm, the red stub the rod direction. Drag to rotate, scroll to zoom; "Flip" draws the arm as mounted (hanging).
@@ -196,6 +196,15 @@ Redo it with the board on a rigid flat plate (glass, acrylic, aluminium), fixed 
 - Result: 4.7 mm rms, LOO 5.4 mm, axis 4.0°; k = 0.992, agreeing with D435 depth (ratio 0.999).
 - Zero offsets (model = reading + offset): shoulder_lift −1.2 ± 1.5°, elbow_flex −8.1 ± 0.9°, wrist_flex −5.7 ± 0.8°, wrist_roll −6.1 ± 1.5°, rod_tilt +2.3 ± 0.6°.
 - Consumers must apply k (or the effective tag size) **and the offsets in software**. Nothing was written to the servos or the URDF.
+
+### Second collection (2026-11-03, 55 captures, board on a rigid plate)
+- Captures #26 and #50 as the capture screen numbers them (1-based; file indices 25, 49) had the wrong circle selected (145 / 55 mm off) and were deleted; the 55-capture file is kept as `tag_calibration_points.json.bak-55`.
+- Coverage of the 53 left: all 13 circles, B at −178 / −90 / 0 / +90, A −50…+45°, board 0.22–0.39 m away, tilted 2–42°, 41 two-tag. No per-circle bias, so the board is flat now.
+- With L free the fit gave L = 67–72 mm in every split (URDF: 42). **The rod had been lengthened by 33 mm**, so the URDF now has L = 75 mm. Holding D = 120, L = 75 fits as well as L free (5.80 vs 5.52 mm rms; even→odd hold-out 6.24 vs 6.27 mm).
+- First saved with `--fix len` (k fit: 1.002). That put the depth wall a median 4.9 mm nearer the arm than the tag plane (D435 depth / k·PnP z = 0.985), so with the 5 mm contact offset and 1 mm tip clearance almost every contact plan was refused ("within the clearance of the wall") and follow lines failed ("can't follow along the wall"). k is barely determined by the contacts: held at the depth's 0.9876 the fit costs 5.91 vs 5.80 mm rms (hold-out 6.30 vs 6.24).
+- **Saved with `python -m real.calibrate_tag_robot --fix len --k-from-depth`**: **5.9 mm rms, LOO 6.3 mm, axis 4.1°**; k = 0.9876 (from depth; JSON `k_from: depth`); offsets shoulder_lift −0.1, elbow_flex −6.5, wrist_flex −4.1, wrist_roll −3.0, rod_tilt +2.3°.
+- rod_servo now lays the tag board frame onto the depth wall (`snap_to_wall`): normal = the wall's, origin along the camera ray onto it; the tags only place the target in the plane. Tags and wall more than 10° / 15 mm apart: board not used that frame; 15 frames in a row: the wall is re-acquired.
+- The rest looks like contact noise, not a missing parameter: lateral rod / A-axis offsets did not lower it. B ≈ +90° captures are worse (6–11 mm) than B ≈ −90° (3–6 mm). The 4° axis error suggests the face was often not pressed flush.
 
 The fit script gained the `arm` group (d_lift, d_elbow, d_wflex; `--fix arm` reproduces the old 11-parameter fit exactly) and `--min-tags`.
 

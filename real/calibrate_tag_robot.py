@@ -9,9 +9,13 @@ and the rod's face center, by forward kinematics on the joint angles, must
 sit on it, with the rod's axis (tool +Z) along the board's inward normal
 -R R_n z. Unknowns, by Levenberg-Marquardt on all captures:
   R, t            camera optical frame -> base frame
-  k               tag scale (print scale, tag size), checked against D435 depth
-  dD, dL          corrections to D (wrist_flex axis -> servo A axis, 120 mm)
-                  and L (servo A axis -> face, 42 mm)
+  k               tag scale (print scale, tag size): held at what the D435 depth
+                  says (median depth / PnP z at the tag centers), so tag points
+                  and depth points land on the same plane in the base frame --
+                  rod_servo plans contacts on the depth wall. --k-fit fits it
+                  instead (the contacts barely determine it: 5.8 vs 5.9 mm rms)
+  dD, dL         corrections to D (wrist_flex axis -> servo A axis, 120 mm)
+                  and L (servo A axis -> face, 75 mm)
   dB, dA          zero offsets: true joint angle = reading + offset
   d_lift, d_elbow, d_wflex
                   the same for shoulder_lift, elbow_flex, wrist_flex (group
@@ -25,6 +29,7 @@ Angles are weighted --angle-weight m/rad against positions.
     python -m real.calibrate_tag_robot --fix len       # D and L held at the URDF's
     python -m real.calibrate_tag_robot --exclude 3 17  # drop bad captures
     python -m real.calibrate_tag_robot --min-tags 2    # only captures that saw both tags
+    python -m real.calibrate_tag_robot --fix len       # as saved 2026-11-03
 """
 
 import argparse
@@ -139,6 +144,9 @@ def main():
     ap.add_argument("--exclude", nargs="*", type=int, default=[], help="capture indices to leave out")
     ap.add_argument("--min-tags", type=int, default=1, help="leave out captures that saw fewer board tags")
     ap.add_argument("--angle-weight", type=float, default=0.05, help="m per rad of axis misalignment")
+    ap.add_argument("--k-fit", action="store_true",
+                    help="fit the tag scale k too, instead of holding it at the D435 depth's "
+                         "(rod_servo's contacts then land off the depth wall)")
     ap.add_argument("--no-save", action="store_true")
     args = ap.parse_args()
 
@@ -153,7 +161,15 @@ def main():
 
     # Start: Kabsch of the circles (k = 1) onto the nominal FK face centers.
     R0, t0 = kabsch(model.cam, np.array([chain.fk(q)[:3, 3] for q in model.q]))
-    p, J, r = fit(model, R0, t0, free, args.angle_weight)
+    p0 = np.zeros(len(NAMES))
+    p0[3:6] = t0
+    if not args.k_fit:
+        depth_k = [d["depth_m"] / d["pnp_z_m"] for pt in points for d in pt.get("tag_depth", {}).values()]
+        if not depth_k:
+            raise SystemExit("no tag depth in the captures to set k from -- pass --k-fit")
+        p0[6] = np.log(np.median(depth_k))
+        free = [k for k in free if k not in GROUPS["scale"]]
+    p, J, r = fit(model, R0, None, free, args.angle_weight, p0=p0)
     tip, z, circle, normal = model.predict(p, R0)
     pos_err = np.linalg.norm(tip - circle, axis=1) * 1e3
     ang_err = np.degrees(np.arccos(np.clip(np.sum(z * normal, axis=1), -1, 1)))
@@ -188,7 +204,7 @@ def main():
               f"IQR {np.subtract(*np.percentile(ratios, [75, 25])):.4f}  (1.0 = agree)")
     print("kinematics (std):")
     print(f"  D = {model.D(p) * 1e3:.1f} mm (nominal 120.0, ±{std.get('dD', 0) * 1e3:.1f})"
-          f"   L = {(model.L0 + p[8]) * 1e3:.1f} mm (nominal 42.0, ±{std.get('dL', 0) * 1e3:.1f})")
+          f"   L = {(model.L0 + p[8]) * 1e3:.1f} mm (nominal {model.L0 * 1e3:.1f}, ±{std.get('dL', 0) * 1e3:.1f})")
     offsets = {chain.names[j]: float(np.degrees(p[k])) for j, k in OFFSET_JOINTS}
     print("  zero offsets (true = reading + offset), deg: " + "  ".join(
         f"{chain.names[j]} {np.degrees(p[k]):+.2f} (±{np.degrees(std.get(NAMES[k], 0)):.2f})" for j, k in OFFSET_JOINTS))
@@ -202,7 +218,8 @@ def main():
         "R": R.tolist(), "t": p[3:6].tolist(),
         "note": "base = R @ (k * camera point) + t; camera points from tag poses use tag_size_m below as given "
                 "and are scaled by k (equivalently, use effective_tag_size_m and scale the board's geometry by k)",
-        "tag_scale_k": k, "tag_size_m": data["board"]["tag_size_m"],
+        "tag_scale_k": k, "k_from": "fit" if args.k_fit else "depth",
+        "tag_size_m": data["board"]["tag_size_m"],
         "effective_tag_size_m": k * data["board"]["tag_size_m"],
         "kinematics": {"D_m": model.D(p), "L_m": model.L0 + p[8],
                        "joint_zero_offsets_deg": offsets,

@@ -296,21 +296,21 @@
   <!-- Link rod: straight 10 mm cylinder driven by servo A; along B's axis when rod_tilt = 0 -->
   <link name="rod_link">
     <inertial>
-      <origin xyz="0 0 -0.021" rpy="0 0 0"/>
+      <origin xyz="0 0 -0.0375" rpy="0 0 0"/>
       <mass value="0.01"/>
-      <inertia ixx="1.53e-06" ixy="0" ixz="0" iyy="1.53e-06" iyz="0" izz="1.25e-07"/>
+      <inertia ixx="4.75e-06" ixy="0" ixz="0" iyy="4.75e-06" iyz="0" izz="1.25e-07"/>
     </inertial>
     <visual>
-      <origin xyz="0 0 -0.021" rpy="0 0 0"/>
+      <origin xyz="0 0 -0.0375" rpy="0 0 0"/>
       <geometry>
-        <cylinder radius="0.005" length="0.042"/>
+        <cylinder radius="0.005" length="0.075"/>
       </geometry>
       <material name="3d_printed"/>
     </visual>
     <collision>
-      <origin xyz="0 0 -0.021" rpy="0 0 0"/>
+      <origin xyz="0 0 -0.0375" rpy="0 0 0"/>
       <geometry>
-        <cylinder radius="0.005" length="0.042"/>
+        <cylinder radius="0.005" length="0.075"/>
       </geometry>
     </collision>
   </link>
@@ -336,7 +336,7 @@
     </actuator>
   </transmission>
 
-  <!-- Tip frame: center of the rod's flat top face, L = 42 mm from servo A's axis.
+  <!-- Tip frame: center of the rod's flat top face, L = 75 mm from servo A's axis.
        +Z points out of the face (approach direction, = -wall normal at contact). -->
   <link name="rod_tip_link">
     <inertial>
@@ -347,7 +347,7 @@
   </link>
 
   <joint name="rod_tip_joint" type="fixed">
-    <origin xyz="0 0 -0.042" rpy="0 3.14159 0"/>
+    <origin xyz="0 0 -0.075" rpy="0 3.14159 0"/>
     <parent link="rod_link"/>
     <child link="rod_tip_link"/>
     <axis xyz="0 0 0"/>
