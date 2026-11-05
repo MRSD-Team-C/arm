@@ -71,6 +71,27 @@ python -m real.rod_servo --remote udp:5005 --display none         # with real.gr
 python -m real.arm_guard -- --remote udp:5005 --display none      # same, home even if rod_servo crashes
 ```
 
+**Recording a run** (on the ground station's computer only; the robot just sends its
+log records over the link):
+
+```bash
+python -m real.ground_station --record              # logs/ground-<time>.mp4 + .jsonl
+python -m tools.bench_plan stats logs/ground-<time>.jsonl --csv logs/targets.csv
+```
+
+The `.mp4` is the window as shown (video and buttons), H.264, and plays even if the
+ground station was killed. The `.jsonl` holds rod_servo's run log (every plan with
+its time and CPU, targets picked and released, states, perf every `--perf-s`) and the
+ground station's commands. `stats` prints per target its plans, the time from the pick
+to the contact, re-aims, the settled gap, the outcome and where it is in the video,
+then plan times, the loop's re-plans, gaps and fps / CPU. `--record-fps 0`: the log
+only. Locally (MJPEG, no ffmpeg needed):
+
+```bash
+python -m real.rod_servo --remote udp:5005 --stream-port 8080 --stream-width 1280 --stream-quality 80 --display none
+python -m real.ground_station --link udp:127.0.0.1:5005 --video http://127.0.0.1:8080/stream.mjpg --record
+```
+
 It reads `calibration/target_board.json`, the board the calibration is collected
 on (`--board` for another layout; k is the camera's, so a calibration carries over
 to another board as long as each board's JSON gives its own tags as printed).
@@ -118,4 +139,5 @@ python -m real.rod_servo --self-test     # sequencer, wall snap, escape, teleop 
 python -m so101.ik --rod                 # IK self-test on the rod chain
 python -m tools.bench_plan run --label <name>            # planning time vs bench/baseline.json
 python -m tools.bench_plan compare bench/baseline.json bench/<name>.json
+python -m tools.bench_plan stats logs/ground-<time>.jsonl     # a recorded run's numbers (also plans-*.jsonl)
 ```

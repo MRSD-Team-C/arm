@@ -94,7 +94,11 @@ frames dropping for --link-timeout-s, or the RC switch: home now.
 
 Plan log (--plan-log DIR, PlanLog): a JSON line per plan -- time, CPU time, result,
 and for contact plans their inputs, which tools/bench_plan.py run --from replays
-offline (on the desktop, after a code change).
+offline (on the desktop, after a code change) -- and per run event: targets picked
+and released, sequencer states, the loop's perf every --perf-s. tools/bench_plan.py
+stats summarizes it (per target: plan, time to contact, gap, outcome). With
+--remote the same records also go to the ground station, which saves them next to
+its video recording (real.ground_station --record): nothing to store on the robot.
 
     conda activate lerobot
     python -m real.rod_servo
@@ -103,11 +107,18 @@ offline (on the desktop, after a code change).
     python -m real.arm_guard -- <the same arguments>   # home after a crash or a hang too
 """
 
+import os
+
+# Before numpy is imported: one BLAS thread, as the servo image sets it. Its threads
+# only spin on these small matrices: contact plans took 2.1x as long with 8 on the
+# desktop, more next to other loads. The planner process inherits it.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+
 import argparse
 import json
 import math
 import multiprocessing
-import os
 import signal
 import time
 from concurrent.futures import Future, ProcessPoolExecutor
@@ -791,10 +802,18 @@ def draw_overlay(img, intr, calib, chain, q, dets, corners, pose, board, circle_
 
 class Perf:
     """Loop rate, mean ms per stage (lap() after each) and plan times, printed every
-    every_s -- to see what the loop costs next to other loads on the Jetson."""
+    every_s -- to see what the loop costs next to other loads on the Jetson -- and given
+    to log (the plan log) with this process's CPU use and the load average."""
 
-    def __init__(self, every_s):
+    def __init__(self, every_s, log=None, joints=None):
         self.every_s, self.t0, self.n, self.ms, self.t = every_s, time.time(), 0, {}, None
+        self.log, self.cpu0 = log, time.process_time()
+        self.joints, self.q_lo, self.q_hi = joints, None, None   # servo readings' range this period, deg
+
+    def reading(self, deg):
+        """This frame's joint readings (deg), for the period's range in the log."""
+        self.q_lo = deg if self.q_lo is None else np.minimum(self.q_lo, deg)
+        self.q_hi = deg if self.q_hi is None else np.maximum(self.q_hi, deg)
 
     def lap(self, stage=None):
         t = time.perf_counter()
@@ -812,6 +831,18 @@ class Perf:
         plans = (f"  | plans {len(plan_s)}: mean {np.mean(plan_s):.2f} s, max {max(plan_s):.2f} s"
                  if plan_s else "")
         print(f"perf: {self.n / (now - self.t0):.1f} fps | ms/frame {stages}{plans}", flush=True)
+        if self.log is not None:
+            cpu = time.process_time()
+            self.log(dict(kind="perf", fps=self.n / (now - self.t0),
+                          ms={k: round(v / self.n, 2) for k, v in self.ms.items()},
+                          plans=len(plan_s), plan_mean_s=float(np.mean(plan_s)) if plan_s else None,
+                          plan_max_s=max(plan_s) if plan_s else None,
+                          cpu_pct=100 * (cpu - self.cpu0) / (now - self.t0), load1=os.getloadavg()[0],
+                          joints=self.joints,
+                          q_min=None if self.q_lo is None else np.round(self.q_lo, 1).tolist(),
+                          q_max=None if self.q_hi is None else np.round(self.q_hi, 1).tolist()))
+            self.cpu0 = cpu
+        self.q_lo = self.q_hi = None
         self.t0, self.n, self.ms = now, 0, {}
         plan_s.clear()
 
@@ -826,19 +857,33 @@ class PlanLog:
     rad), point, normal, wall_n, wall_p0 -- tools/bench_plan.py run --from replays it.
     home, backout, approach, follow, retarget, escape (in the loop): ok, plan_s, cpu_s.
     settled (once per contact, SETTLED_AFTER_S after it): gap_m, the rod's face off the wall
-    by FK of the joint readings, vs planned_m; lag_deg, command - reading per joint."""
+    by FK of the joint readings, vs planned_m; lag_deg, command - reading per joint.
+    Run events (the main loop): target (n, label, x board m, source click / ground),
+    release (n, why), state (the sequencer's state, n, reached, mode: on each change),
+    stop and remote (why), perf (Perf).
 
-    def __init__(self, directory, header):
-        os.makedirs(directory, exist_ok=True)
-        self.path = os.path.join(directory, time.strftime("plans-%Y%m%d-%H%M%S.jsonl"))
-        self.f = open(self.path, "a", buffering=1)   # line-buffered: a crash keeps what was logged
-        self({"kind": "start", **header})
+    Written to directory (None: no file) and/or sent over link (the ground station's,
+    remote_link send_log), which saves it with real.ground_station --record: then
+    nothing is stored on the robot."""
 
-    def __call__(self, rec):
-        self.f.write(json.dumps({"t": round(time.time(), 3), **rec}) + "\n")
+    def __init__(self, directory, header, link=None):
+        self.path, self.f, self.link = None, None, link
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+            self.path = os.path.join(directory, time.strftime("plans-%Y%m%d-%H%M%S.jsonl"))
+            self.f = open(self.path, "a", buffering=1)   # line-buffered: a crash keeps what was logged
+        self({"kind": "start", **header}, header=True)
+
+    def __call__(self, rec, header=False):
+        rec = {"t": round(time.time(), 3), **rec}
+        if self.f is not None:
+            self.f.write(json.dumps(rec) + "\n")
+        if self.link is not None:
+            self.link.send_log(rec, header=header)
 
     def close(self):
-        self.f.close()
+        if self.f is not None:
+            self.f.close()
 
 
 class TagRoi:
@@ -933,8 +978,13 @@ def main():
                    help="heartbeat to real.arm_guard on this localhost UDP port (the guard sets it)")
     g.add_argument("--perf-s", type=float, default=5.0,
                    help="print the loop rate, ms per stage and plan times this often (0: never)")
+    g.add_argument("--print-joints", metavar="HZ", type=float, nargs="?", const=2.0, default=None,
+                   help="print the shoulder joints' readings (deg) and their range since the start this "
+                        "many times a second (default 2); every joint's range at the exit either way")
     g.add_argument("--plan-log", metavar="DIR", default=None,
-                   help="log every plan (time, CPU, result, inputs) to DIR/plans-<time>.jsonl")
+                   help="log every plan (time, CPU, result, inputs) and the run's events (targets, states, "
+                        "perf) to DIR/plans-<time>.jsonl; tools.bench_plan stats summarizes it. With "
+                        "--remote they go to the ground station anyway (saved with its --record)")
     g.add_argument("--plan-log-counts", action="store_true",
                    help="contact plans also count their FK / IK / wall-check calls (a few %% slower)")
     from real.mavlink_trigger import FC_PORT, add_trigger_args, trigger_from_args
@@ -1041,12 +1091,14 @@ def main():
 
     planner = start_planner()
     plan_log = None
-    if args.plan_log:
+    if args.plan_log or link is not None:   # to the ground station too, which saves it with --record
         # The whole calibration, so a replay plans on this chain after a recalibration too.
         plan_log = PlanLog(args.plan_log, dict(calib_file=args.calib, calib=json.load(open(args.calib)),
                                                params=asdict(params), counts=args.plan_log_counts,
-                                               q_home=None if q_home is None else q_home.tolist()))
-        print(f"plan log: {plan_log.path}")
+                                               q_home=None if q_home is None else q_home.tolist()), link=link)
+        if plan_log.path:
+            print(f"plan log: {plan_log.path}")
+    event = plan_log if plan_log is not None else (lambda rec: None)   # run events, into the plan log
     seq = RodSequencer(chain, params, q_home, planner=planner, plan_log=plan_log, count_work=args.plan_log_counts)
 
     started = link is None
@@ -1080,7 +1132,12 @@ def main():
     fps, t_prev, t_status = 0.0, time.time(), 0.0
     link_was_ok = False
     q = read_q(robot, names) + off
-    perf = Perf(args.perf_s)
+    perf = Perf(args.perf_s, log=plan_log, joints=list(names))
+    # servo readings (deg): their range since the start, and when they were printed last
+    q_lo = q_hi = None
+    t_joints = 0.0
+    pj = [names.index(j) for j in ("shoulder_pan", "shoulder_lift")]
+    last_state = None
     try:
         while not stop:
             perf.lap()
@@ -1116,22 +1173,31 @@ def main():
                 pose_filter.reset()
 
             # --- selection: clicks, the ground station, start / stop, the flight controller
-            def stop_arm(why):
-                nonlocal target, started, mode
-                print(f"{why} -- releasing the target and returning home")
+            def end_target(why):
+                nonlocal target
+                if target is not None:
+                    event(dict(kind="release", n=target.n, why=why))
                 target = None
+
+            def stop_arm(why):
+                nonlocal started, mode
+                print(f"{why} -- releasing the target and returning home")
+                event(dict(kind="stop", why=why))
+                end_target("stop")
                 seq.request_home()
                 started = link is None
                 mode = "auto"
 
-            def pick(u, v):
+            def pick(u, v, source):
                 nonlocal target, next_n, alert
                 t = pick_target(u, v, next_n, pose, board, circle_uv, intr)
                 if isinstance(t, str):
                     print(f"click: {t}")
                     return t
+                end_target(f"target #{t.n} picked")
                 target, next_n, alert = t, next_n + 1, None
                 print(f"target #{t.n}: {t.label}")
+                event(dict(kind="target", n=t.n, label=t.label, x=t.x.tolist(), source=source))
                 return "ok"
 
             allowed = started and rc_ok
@@ -1139,7 +1205,7 @@ def main():
                 if mode == "teleop":
                     print("click ignored: teleop mode")
                 elif allowed:
-                    pick(x, y)
+                    pick(x, y, "click")
                 else:
                     print("click ignored: " + ("not started" if rc_ok else "the flight controller says stop"))
             clicks.clear()
@@ -1152,6 +1218,7 @@ def main():
                     else:
                         if not started:
                             print("remote: START -- click a point on the board")
+                            event(dict(kind="remote", why="start"))
                         started = True
                 elif c.op in ("stop", "home"):
                     stop_arm("remote: STOP")
@@ -1161,7 +1228,7 @@ def main():
                 elif c.op == "release":
                     if target is not None:
                         print("remote: target released")
-                    target = None
+                    end_target("remote release")
                 elif c.op == "mode" and c.mode == "teleop" and mode != "teleop":
                     leader = link.leader()
                     if not allowed:
@@ -1171,9 +1238,12 @@ def main():
                         print("remote: teleop refused -- no leader arm frames from the ground station")
                     else:
                         print("remote: TELEOP -- following the leader arm (slowly until caught up)")
-                        mode, target, teleop_engaged = "teleop", None, False
+                        event(dict(kind="remote", why="teleop"))
+                        end_target("teleop")
+                        mode, teleop_engaged = "teleop", False
                 elif c.op == "mode" and c.mode == "auto" and mode == "teleop":
                     print(f"remote: AUTO -- holding; home in {args.home_after_s:.0f} s unless a point is clicked")
+                    event(dict(kind="remote", why="auto"))
                     mode = "auto"
                 elif c.op in ("select_at", "select_id") and mode == "teleop":
                     results[c.seq] = "teleop mode"
@@ -1182,7 +1252,7 @@ def main():
                 elif c.op in ("select_at", "select_id") and not allowed:
                     results[c.seq] = "not started" if rc_ok else "rc stop"
                 elif c.op == "select_at":
-                    results[c.seq] = pick(c.u * w, c.v * h)
+                    results[c.seq] = pick(c.u * w, c.v * h, "ground")
                 elif c.op == "select_id":
                     results[c.seq] = "ok" if target is not None and c.id == target.n else "click the board instead"
             link_ok = link is not None and link.link_ok(now)
@@ -1203,11 +1273,19 @@ def main():
                 link.ack(c.seq, results.get(c.seq, "ok"))
             if target is not None and (last_seen is None or now - last_seen > args.keep_target_s):
                 print(f"target #{target.n}: board not seen for {args.keep_target_s:.0f} s -- target dropped")
-                target = None
+                end_target("board not seen")
 
             # --- arm, wall, sequencer
             perf.lap("select")
             q = read_q(robot, names) + off
+            reading = np.degrees(q - off)
+            q_lo = reading if q_lo is None else np.minimum(q_lo, reading)
+            q_hi = reading if q_hi is None else np.maximum(q_hi, reading)
+            perf.reading(reading)
+            if args.print_joints and now - t_joints >= 1.0 / args.print_joints:
+                t_joints = now
+                print("joints: " + "   ".join(f"{names[i]} {reading[i]:+6.1f} [{q_lo[i]:+.1f} .. {q_hi[i]:+.1f}]"
+                                              for i in pj), flush=True)
             perf.lap("arm_read")
             anchor = frame.point(target.x) if (frame is not None and target is not None) else (
                 frame.t if frame is not None else None)
@@ -1248,7 +1326,7 @@ def main():
                 alert = (f"#{target.n} {target.label}: {seq.gave_up[1]} -- "
                          f"gave up after {args.max_tries} tries, pick another point", now)
                 print(f"target released, can't plan to {alert[0]}")
-                target = None   # the arm holds, then goes home after --home-after-s
+                end_target(f"gave up: {seq.gave_up[1]}")   # the arm holds, then goes home after --home-after-s
             if seq.state == "planning" and now - seq._t_plan > args.plan_timeout_s:
                 # A hung plan: kill the worker, so the plan fails (BrokenProcessPool) like any other.
                 print(f"planner: no result in {args.plan_timeout_s:.0f} s -- restarting it")
@@ -1256,6 +1334,10 @@ def main():
                     proc.terminate()
                 planner.shutdown(wait=False, cancel_futures=True)
                 planner = seq.planner = start_planner(warm=False)
+            state = (seq.state, seq.target.n if seq.target is not None else None, seq.reached, mode)
+            if state != last_state:
+                event(dict(kind="state", state=state[0], n=state[1], reached=state[2], mode=mode))
+                last_state = state
             perf.lap("seq")
             q_send = np.clip(q_cmd, send_lo, send_hi)
             now_clamped = tuple(names[i] for i in np.flatnonzero(np.abs(q_send - q_cmd) > math.radians(0.5)))
@@ -1302,7 +1384,7 @@ def main():
                 elif key in (ord("0"), ord("r")):
                     if target is not None:
                         print(f"target #{target.n} released")
-                    target = None
+                    end_target("key release")
                 elif key == ord("w"):
                     print("dropping the wall estimate -- re-acquiring it through the board")
                     tracker.reset()
@@ -1314,6 +1396,10 @@ def main():
         try:
             # Esc / a signal / an error: back out of a contact first, then step home.
             print(f"{stop[0] if stop else 'exit'} -- backing out and returning home")
+            event(dict(kind="stop", why=f"exit: {stop[0] if stop else 'exit'}"))
+            if q_lo is not None:
+                print("joint readings this run (deg): " + "  ".join(
+                    f"{n} {a:+.1f} .. {b:+.1f}" for n, a, b in zip(names, q_lo, q_hi)))
             beat.send("shutdown", deadline_s=SHUTDOWN_BEAT_S)
             t_end = time.time() + 30.0
             while seq.state in ("contact", "backout", "planning") and time.time() < t_end:

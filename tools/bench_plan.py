@@ -18,6 +18,13 @@ scenarios: (re)writes bench/scenarios.jsonl from SCENARIOS: board poses of the
 tag-board calibration captures, the wall on the board's plane. Only needed to
 change the set -- the baseline's timings are for the committed one.
 
+stats: a live run's numbers from its log (rod_servo --plan-log DIR, or the ground
+station's real.ground_station --record log, which holds the same records): per
+target its plans, time from the pick to the contact, re-aims, the settled gap and
+how it ended (with the time in the ground station's video); then plan times, the
+loop's own plans (follow, retarget, ...), gaps and the loop's perf (fps, CPU).
+--csv writes the per-target table.
+
 compare: a table of runs against the first (time per plan, work counts, result
 changes) and, with matplotlib, a chart (bench/compare.png). Given a run on the
 Jetson and one on the desktop of the same code, it prints the Jetson/desktop
@@ -28,6 +35,7 @@ time ratio; pass that as --jetson-factor to estimate Jetson times of desktop run
     python -m tools.bench_plan run --label faster-ik --profile   # + where the time goes
     python -m tools.bench_plan compare bench/baseline.json bench/faster-ik.json
     python -m tools.bench_plan run --from logs/plans-20261104-*.jsonl --slowest 20 --label live-base
+    python -m tools.bench_plan stats logs/ground-20261104-*.jsonl --csv logs/targets.csv
 
     # on the Jetson, in the servo image (the same code as a desktop run):
     docker compose run --rm -v $PWD/bench:/app/bench servo \\
@@ -43,6 +51,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 import argparse
 import json
 import platform
+import re
 import subprocess
 import sys
 import time
@@ -132,7 +141,8 @@ def load_plans(paths, slowest=None):
             if rec["kind"] == "start":
                 header, chain = rec, Calibration(data=rec["calib"]).chain()[0]
             elif rec["kind"] == "contact" and "q_start" in rec:
-                name = rec.get("name") or f"{os.path.basename(path)[6:-6]}:{line_no} {rec['target']}"[:40]
+                stem = os.path.basename(path).split("-", 1)[-1].removesuffix(".jsonl")   # plans- / ground-
+                name = rec.get("name") or f"{stem}:{line_no} {rec['target']}"[:40]
                 recs.append((name, chain, header["params"], rec))
     if slowest:
         recs = sorted(recs, key=lambda r: -r[3].get("plan_s", 0.0))[:slowest]
@@ -334,6 +344,170 @@ def compare(args):
     print(f"\nsaved {args.out}")
 
 
+def _robot_records(path):
+    """(robot records in their order, video t0 or None) of a plan log or a ground station
+    log; robot records keep t (the robot's clock) and, from the ground station, t_rx
+    (arrival, the ground's clock -- the video's)."""
+    recs, t0, seen_start = [], None, False
+    for line in open(path):
+        rec = json.loads(line)
+        if rec.get("src") == "ground":
+            if rec["kind"] == "video":
+                t0 = rec["t0"]
+            continue
+        if rec["kind"] == "start":   # sent again to a reconnected ground station
+            if seen_start:
+                continue
+            seen_start = True
+        recs.append(rec)
+    recs.sort(key=lambda r: r["t"])
+    return recs, t0
+
+
+def _spread(xs, scale=1.0, unit="s", digits=2):
+    xs = [x * scale for x in xs if x is not None]
+    if not xs:
+        return "-"
+    return (f"median {np.median(xs):.{digits}f} {unit}, mean {np.mean(xs):.{digits}f}, "
+            f"max {max(xs):.{digits}f}  (n {len(xs)})")
+
+
+INLINE = ("retarget", "follow", "approach", "backout", "home", "escape")
+
+
+def run_targets(recs, t0=None):
+    """Per target n: label, source, t_pick, plans, reached, retargets, gap, outcome."""
+    targets, cur = {}, None
+
+    def get(n, rec):
+        if n not in targets:   # a log from before the target records: from its first plan
+            targets[n] = dict(n=n, label=rec.get("target") or rec.get("label"), source=None,
+                              t_pick=rec["t"] - rec.get("latency_s", 0.0), t_rx=None, plans=[],
+                              t_reached=None, retargets=0, retargets_ok=0, gap_m=None, end=None)
+        return targets[n]
+
+    settle_s = 0.7   # rod_servo.SETTLED_AFTER_S: settled records come this long after the contact
+    for r in recs:
+        k, n = r["kind"], r.get("n")
+        if k == "target":
+            cur = n
+            tg = get(n, r)
+            tg.update(label=r["label"], source=r["source"], t_pick=r["t"], t_rx=r.get("t_rx"))
+        elif k == "contact" and n is not None:
+            cur = n
+            get(n, r)["plans"].append(r)
+        elif k == "state" and n is not None:
+            cur = n
+            tg = get(n, r)
+            if r["state"] == "contact" and r["reached"] and tg["t_reached"] is None:
+                tg["t_reached"] = r["t"]
+        elif k == "settled" and n is not None:
+            tg = get(n, r)
+            if tg["gap_m"] is None:
+                tg["gap_m"] = r["gap_m"]
+            if tg["t_reached"] is None:
+                tg["t_reached"] = r["t"] - settle_s
+        elif k == "retarget" and cur in targets:
+            targets[cur]["retargets"] += 1
+            targets[cur]["retargets_ok"] += bool(r.get("ok"))
+        elif k == "release" and n in targets and targets[n]["end"] is None:
+            targets[n]["end"] = r["why"]
+    for tg in targets.values():
+        tg["video_s"] = (tg["t_rx"] - t0) if t0 is not None and tg["t_rx"] is not None else None
+        tg["reach_s"] = tg["t_reached"] - tg["t_pick"] if tg["t_reached"] is not None else None
+        ok = [p for p in tg["plans"] if p["ok"]]
+        tg["outcome"] = ("contact" if tg["t_reached"] is not None else
+                         f"no contact ({tg['end']})" if tg["end"] else "no contact")
+        tg["first_plan_s"] = tg["plans"][0].get("latency_s") if tg["plans"] else None
+        tg["plans_ok"], tg["plans_n"] = len(ok), len(tg["plans"])
+    return [targets[n] for n in sorted(targets)]
+
+
+def stats(args):
+    rows = []
+    for path in args.logs:
+        recs, t0 = _robot_records(path)
+        if not recs:
+            print(f"{path}: no robot records")
+            continue
+        head = next((r for r in recs if r["kind"] == "start"), None)
+        span = recs[-1]["t"] - recs[0]["t"]
+        print(f"\n=== {path}  ({span / 60:.1f} min" + (", with video" if t0 is not None else "") + ")")
+        if head is not None:
+            p = head["params"]
+            print(f"params: contact offset {p['contact_offset_m'] * 1e3:.0f} mm, standoff {p['standoff_m'] * 1e2:.0f} cm, "
+                  f"max angle {p['max_angle_deg']:g} deg, replan {p['replan_m'] * 1e2:g} cm / {p['replan_deg']:g} deg; "
+                  f"calibration rms {head.get('calib', {}).get('position_rms_mm', float('nan')):.1f} mm")
+        targets = run_targets(recs, t0)
+        print(f"\n{'#':>3} {'target':<22} {'src':<6} {'video':>7} {'plans':>5} {'1st plan':>8} {'reach':>7} "
+              f"{'re-aims':>7} {'gap mm':>6}  outcome")
+        def fmt(x, f):
+            return "-" if x is None else f(x)
+
+        for tg in targets:
+            video = fmt(tg["video_s"], lambda v: f"{int(v // 60)}:{v % 60:04.1f}")
+            first = fmt(tg["first_plan_s"], lambda x: f"{x:.2f} s")
+            reach = fmt(tg["reach_s"], lambda x: f"{x:.1f} s")
+            gap = fmt(tg["gap_m"], lambda x: f"{x * 1e3:.1f}")
+            plans, aims = f"{tg['plans_ok']}/{tg['plans_n']}", f"{tg['retargets_ok']}/{tg['retargets']}"
+            print(f"{tg['n']:>3} {str(tg['label'])[:22]:<22} {tg['source'] or '-':<6} {video:>7} {plans:>5} "
+                  f"{first:>8} {reach:>7} {aims:>7} {gap:>6}  {tg['outcome']}")
+            rows.append(dict(log=os.path.basename(path), **{k: tg[k] for k in (
+                "n", "label", "source", "video_s", "plans_ok", "plans_n", "first_plan_s", "reach_s",
+                "retargets", "retargets_ok", "gap_m", "outcome")}))
+        reached = [tg for tg in targets if tg["reach_s"] is not None]
+        print(f"\ntargets {len(targets)}, contact {len(reached)}"
+              + (f" ({100 * len(reached) / len(targets):.0f} %)" if targets else ""))
+        print(f"pick -> contact: {_spread([tg['reach_s'] for tg in reached])}")
+        contact = [r for r in recs if r["kind"] == "contact"]
+        print(f"contact plans: {sum(r['ok'] for r in contact)}/{len(contact)} ok; "
+              f"request -> result {_spread([r.get('latency_s') for r in contact])}")
+        if contact:
+            busy = [r["cpu_s"] / r["plan_s"] for r in contact if r.get("plan_s")]
+            print(f"  plan itself {_spread([r.get('plan_s') for r in contact])}; CPU/wall "
+                  f"{np.mean(busy):.2f} (below 1: the planner waited for the CPU)")
+            fails = {}   # by reason, the numbers in it as N
+            for r in contact:
+                if not r["ok"]:
+                    why = re.sub(r"[-+]?\d+(\.\d+)?", "N", r["result"])
+                    fails[why] = fails.get(why, 0) + 1
+            for why, c in sorted(fails.items(), key=lambda x: -x[1]):
+                print(f"  failed x{c}: {why}")
+        print("in the loop:")
+        for kind in INLINE:
+            rs = [r for r in recs if r["kind"] == kind]
+            if rs:
+                print(f"  {kind:<9} {sum(bool(r['ok']) for r in rs)}/{len(rs)} ok, "
+                      f"{_spread([r.get('plan_s') for r in rs], 1e3, 'ms', 1)}")
+        gaps = [r["gap_m"] for r in recs if r["kind"] == "settled"]
+        if gaps:
+            plan_m = next(r["planned_m"] for r in recs if r["kind"] == "settled")
+            print(f"settled gap (planned {plan_m * 1e3:.0f} mm): mean {np.mean(gaps) * 1e3:.1f} mm, "
+                  f"std {np.std(gaps) * 1e3:.1f}, min {min(gaps) * 1e3:.1f}, max {max(gaps) * 1e3:.1f}  (n {len(gaps)})")
+        perf = [r for r in recs if r["kind"] == "perf"]
+        if perf:
+            stages = {}
+            for r in perf:
+                for k, v in r["ms"].items():
+                    stages.setdefault(k, []).append(v)
+            print(f"loop: {_spread([r['fps'] for r in perf], 1, 'fps', 1)}, min {min(r['fps'] for r in perf):.1f}; "
+                  f"CPU {np.mean([r['cpu_pct'] for r in perf]):.0f} % of a core (max "
+                  f"{max(r['cpu_pct'] for r in perf):.0f}), load {np.mean([r['load1'] for r in perf]):.1f}")
+            print("  ms/frame: " + "  ".join(f"{k} {np.mean(v):.1f}" for k, v in stages.items()))
+            ranged = [r for r in perf if r.get("q_min") is not None]
+            if ranged:
+                lo, hi = np.min([r["q_min"] for r in ranged], 0), np.max([r["q_max"] for r in ranged], 0)
+                print("joint readings (deg): " + "  ".join(
+                    f"{n} {a:+.1f}..{b:+.1f}" for n, a, b in zip(ranged[0]["joints"], lo, hi)))
+    if args.csv and rows:
+        import csv
+        with open(args.csv, "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+        print(f"\nsaved {args.csv} ({len(rows)} targets)")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -352,6 +526,9 @@ def main(argv=None):
     m.add_argument("--points", default=os.path.join(CALIB_DIR, "tag_calibration_points.json"),
                    help="tag-board calibration captures (the board poses)")
     m.add_argument("--out", default=SCENARIO_FILE)
+    st = sub.add_parser("stats", help="a live run's numbers from its plan log or ground station log")
+    st.add_argument("logs", nargs="+", metavar="JSONL")
+    st.add_argument("--csv", help="also write the per-target table here")
     c = sub.add_parser("compare", help="compare runs against the first")
     c.add_argument("files", nargs="+")
     c.add_argument("--out", default=os.path.join(OUT_DIR, "compare.png"), help="chart (needs matplotlib)")
@@ -362,6 +539,8 @@ def main(argv=None):
         run(args)
     elif args.cmd == "scenarios":
         make_scenarios(args)
+    elif args.cmd == "stats":
+        stats(args)
     else:
         compare(args)
 

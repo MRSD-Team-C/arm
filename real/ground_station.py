@@ -16,6 +16,8 @@ computer with --remote, then:
     python -m real.ground_station --video rtsp://192.168.42.129:8554/fpv_stream --link udp:192.168.144.20:5005
     # with the SO-101 leader arm plugged in, for teleop
     python -m real.ground_station --video udp://0.0.0.0:5600 --link udp:192.168.144.20:5005 --leader-port /dev/ttyACM0
+    # record the window (video + buttons) to logs/ground-<time>.mp4, on this computer
+    python -m real.ground_station --record
 
 Controls: buttons under the video (grayed out while they would be refused).
   START        the arm may follow a target from now on
@@ -45,10 +47,20 @@ number) and wall, and the last command's outcome ("not started": START first; "r
 says stop; "no leader arm data": the robot hears no leader frames). With
 --leader-port, the leader arm's angles are streamed to the robot all the time
 (~30 Hz; the robot uses them only in teleop), and the third line shows them.
+
+--record [DIR]: the window as shown (video + buttons) into DIR/ground-<time>.mp4
+(real.video_stream.Mp4Recorder, encoded here: nothing on the robot), and next to
+it ground-<time>.jsonl: the robot's run log as it arrives over the link (rod_servo's
+plan log: plans, targets, states, perf; each with t_rx, its arrival time here), the
+video's start (t0), each command sent and each change of the robot's status, all
+on this computer's clock. tools.bench_plan stats summarizes it, with each target's
+time in the video; tools.bench_plan run --from replays its plans.
 """
 
 import argparse
+import json
 import os
+import signal
 import threading
 import time
 
@@ -194,6 +206,11 @@ def main():
     p.add_argument("--leader-id", default=None,
                    help="the leader arm's LeRobot calibration id (in calibration/lerobot/)")
     p.add_argument("--leader-hz", type=float, default=30.0, help="leader frames sent per second")
+    p.add_argument("--record", metavar="DIR", nargs="?", const="logs", default=None,
+                   help="record the window to DIR/ground-<time>.mp4 (default DIR: logs), the robot's run log "
+                        "and the events to .jsonl")
+    p.add_argument("--record-fps", type=float, default=30.0,
+                   help="--record video frames per second at most (0: no video, the log only)")
     args = p.parse_args()
 
     if args.leader_port == "none":
@@ -206,6 +223,21 @@ def main():
         from real.teleop import LEADER_ID, LeaderArm, LeaderStreamer
         streamer = LeaderStreamer(LeaderArm(args.leader_port, args.leader_id or LEADER_ID), link, args.leader_hz)
     reader = LatestFrameReader(args.video)
+    recorder, rec_log, rec_last, video_logged = None, None, None, False   # rec_last: status fields last logged
+    if args.record is not None:
+        from real.video_stream import Mp4Recorder
+        os.makedirs(args.record, exist_ok=True)
+        base = os.path.join(args.record, time.strftime("ground-%Y%m%d-%H%M%S"))
+        if args.record_fps > 0:
+            recorder = Mp4Recorder(base + ".mp4", fps=args.record_fps, width=10 ** 6)   # as shown
+        rec_log = open(base + ".jsonl", "a", buffering=1)
+        print(f"recording: " + (f"{base}.mp4 ({recorder.codec}), " if recorder else "") + f"log {base}.jsonl")
+        link.log_sink = lambda rec: rec_log.write(json.dumps({"t_rx": round(time.time(), 3), **rec}) + "\n")
+
+    def record(rec):
+        if rec_log is not None:
+            rec_log.write(json.dumps({"t": round(time.time(), 3), "src": "ground", **rec}) + "\n")
+
     cv2.namedWindow(WIN, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
 
     # size: video (w, h) shown, None while there is none; click: (x, y, t) of the last click
@@ -218,6 +250,7 @@ def main():
     def send(op, label, **fields):
         seq = link.send(op, **fields)
         ui["last"] = (seq, label)
+        record(dict(kind="command", op=op, label=label, **fields))
         return seq
 
     def on_mouse(event, x, y, flags, param):
@@ -240,6 +273,11 @@ def main():
             send("select_at", f"click ({x}, {y})", u=x / w, v=y / h)
 
     cv2.setMouseCallback(WIN, on_mouse)
+
+    def interrupt(*_):
+        raise KeyboardInterrupt
+    for sig in (signal.SIGTERM, signal.SIGHUP):   # killed, the terminal closed: finish the recording too
+        signal.signal(sig, interrupt)
 
     def quit_():
         ui["quit"] = True
@@ -343,7 +381,18 @@ def main():
                          + "  ".join(f"{x:+.0f}" for x in streamer.q))
                 color3 = (255, 255, 0) if status and status.get("mode") == "teleop" else (255, 255, 255)
             line(2, line3, color3)
-            cv2.imshow(WIN, np.vstack([frame, bar]))
+            shown = np.vstack([frame, bar])
+            cv2.imshow(WIN, shown)
+            if recorder is not None:
+                recorder.publish(shown)
+                if not video_logged and recorder.t0 is not None:
+                    record(dict(kind="video", path=recorder.path, t0=recorder.t0, codec=recorder.codec))
+                    video_logged = True
+            if rec_log is not None:
+                fields = {k: st.get(k) for k in ("plan", "selected", "started", "mode", "alert")}
+                if fields != rec_last:
+                    record(dict(kind="status", **fields))
+                    rec_last = fields
 
             key = cv2.waitKey(15) & 0xFF
             if (ui["quit"] or key in (ord("q"), 27)
@@ -358,6 +407,11 @@ def main():
         reader.close()
         link.close()
         cv2.destroyAllWindows()
+        if recorder is not None:
+            recorder.close()
+            print(f"recorded {recorder.frames} frames: {recorder.path}")
+        if rec_log is not None:
+            rec_log.close()
 
 
 if __name__ == "__main__":

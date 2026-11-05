@@ -29,6 +29,14 @@ are fire-and-forget -- no seq, no ack, no resend: a lost frame is superseded
 by the next one. Each carries a counter n, and the robot side keeps only the
 newest (leader()), so a late, reordered frame never moves the arm backwards.
 
+Log records (robot -> ground, send_log): the robot's run log (rod_servo's plan log:
+plans, targets, states, perf), for the ground station to save (--record) so nothing
+needs storing or copying on the robot. Each datagram carries one record with lid
+(random per robot run) and n (counting up); the robot keeps it until the ground
+side's heartbeat acks it (log_ack: every n up to it received) and resends it every
+LOG_RESEND_S until then (keeping LOG_KEEP at most). The run's header record goes out
+again to every new ground station session.
+
 Reliability: every command carries (sid, seq) -- sid is random per ground
 station run, seq counts up. The ground side resends a command until its seq
 comes back in the status' "ack" (or gives up after give_up_s); the robot side
@@ -39,6 +47,7 @@ MAVLink over Herelink) is a drop-in replacement registered in open_*_link():
 
   robot side:   poll() -> [Command]   new commands since the last call (no heartbeats,
                                       no leader frames)
+                send_log(rec, header=False)   one log record, delivered reliably
                 leader() -> LeaderFrame | None   newest leader frame (None before the first)
                 ack(seq, result)      record the outcome of a command for the next status
                 send_status(dict)     send status (+ "ack": {seq: result}) to the ground station
@@ -47,7 +56,8 @@ MAVLink over Herelink) is a drop-in replacement registered in open_*_link():
   ground side:  send(op, **fields) -> seq
                 send_leader(q)        one leader frame (fire-and-forget, any thread)
                 tick(now)             resend unacked commands, send heartbeats
-                poll_status() -> dict | None   latest status (None before the first)
+                poll_status() -> dict | None   latest status (None before the first); log
+                                      records go to log_sink(rec) (if set) as they arrive
                 status_time           time the latest status arrived (None before the first)
                 pending() -> {seq: Command}    commands sent but not acked yet
                 results               {seq: result} of acked (or "timeout") commands
@@ -74,6 +84,9 @@ MODES = ("auto", "teleop")
 GRID_FIELDS = (("spacing_mm", float, 1.0, 300.0), ("radius_mm", float, 0.0, 100.0), ("half", int, 0, 8))
 LEADER_JOINTS = 6  # shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll, gripper
 MAX_DATAGRAM = 8192
+LOG_RESEND_S = 0.5   # an unacked log record is sent again this often
+LOG_KEEP = 4000      # unacked log records kept at most (oldest dropped)
+LOG_BURST = 50       # resends per send_status at most
 
 
 @dataclass
@@ -88,6 +101,7 @@ class Command:
     spacing_mm: float | None = None  # grid: lattice spacing
     radius_mm: float | None = None   # grid: acceptance-disk radius
     half: int | None = None          # grid: points each side of the tag (2 -> 5x5)
+    log_ack: int | None = None       # heartbeat: log records received, every n up to this
 
     def to_json(self):
         return json.dumps({k: val for k, val in asdict(self).items() if val is not None})
@@ -121,6 +135,8 @@ def parse_message(data):
         cmd = Command(op=d["op"], seq=int(d.get("seq", 0)), sid=int(d.get("sid", 0)))
         if cmd.op not in OPS:
             raise ValueError(f"unknown op {cmd.op!r}")
+        if cmd.op == "heartbeat" and d.get("log_ack") is not None:
+            cmd.log_ack = int(d["log_ack"])
         if cmd.op == "select_at":
             cmd.u, cmd.v = float(d["u"]), float(d["v"])
             if not (0.0 <= cmd.u <= 1.0 and 0.0 <= cmd.v <= 1.0):
@@ -170,6 +186,35 @@ class UdpCommandServer:
         self._taken = set()        # seqs of the current session already returned by poll()
         self._acks = OrderedDict()  # seq -> result, the most recent keep_acks
         self._leader = None        # newest LeaderFrame of the current session
+        self._lid = random.getrandbits(31)   # this run's log
+        self._log_n = 0
+        self._log_out = OrderedDict()   # n -> [datagram, last sent]: log records not acked yet
+        self._log_header, self._log_header_n = None, None   # sent again to each new session
+
+    def send_log(self, rec, header=False):
+        """Queue one log record (a JSON-able dict) for the ground station, sent now if one
+        is connected and again until acked. header: the run's first record, which every
+        later ground station session gets too."""
+        self._log_n += 1
+        if header:
+            self._log_header, self._log_header_n = rec, self._log_n
+        data = json.dumps(dict(lid=self._lid, log_n=self._log_n, rec=rec)).encode("utf-8")
+        if len(data) > MAX_DATAGRAM:
+            print(f"remote: log record {rec.get('kind')} too big ({len(data)} B), not sent")
+            return
+        self._log_out[self._log_n] = entry = [data, 0.0]
+        while len(self._log_out) > LOG_KEEP:
+            self._log_out.popitem(last=False)
+        self._tx_log(entry, time.time())
+
+    def _tx_log(self, entry, now):
+        if self.peer is None:
+            return
+        try:
+            self.sock.sendto(entry[0], self.peer)
+            entry[1] = now
+        except OSError:
+            pass  # kept: sent again later
 
     def poll(self):
         cmds = []
@@ -190,11 +235,16 @@ class UdpCommandServer:
                 self._sid, self._taken = cmd.sid, set()
                 self._acks.clear()
                 self._leader = None
+                if self._log_header is not None and self._log_header_n not in self._log_out:
+                    self.send_log(self._log_header, header=True)   # the new session's file starts with it too
             if isinstance(cmd, LeaderFrame):
                 if self._leader is None or cmd.n > self._leader.n:  # else late / reordered
                     cmd.t, self._leader = self.last_heard, cmd
                 continue
             if cmd.op == "heartbeat":
+                if cmd.log_ack is not None:
+                    while self._log_out and next(iter(self._log_out)) <= cmd.log_ack:
+                        self._log_out.popitem(last=False)
                 continue
             if cmd.seq in self._taken:
                 continue  # a resend: our ack hasn't reached the ground station yet
@@ -219,6 +269,13 @@ class UdpCommandServer:
             self.sock.sendto(json.dumps(msg).encode("utf-8"), self.peer)
         except OSError as e:
             print(f"remote: status not sent: {e}")
+        now, sent = time.time(), 0
+        for entry in self._log_out.values():   # unacked log records
+            if sent >= LOG_BURST:
+                break
+            if now - entry[1] >= LOG_RESEND_S:
+                self._tx_log(entry, now)
+                sent += 1
 
     def link_ok(self, now=None):
         now = time.time() if now is None else now
@@ -242,6 +299,8 @@ class UdpGroundClient:
         self._pending = {}         # seq -> [Command, first sent, last sent]
         self._t_heartbeat = 0.0
         self._leader_n = 0
+        self.log_sink = None       # called with each new log record from the robot
+        self._log_lid, self._log_ack, self._log_got = None, 0, set()   # got: received past log_ack
 
     def _tx(self, cmd):
         self._tx_raw(cmd.to_json())
@@ -269,7 +328,7 @@ class UdpGroundClient:
         now = time.time() if now is None else now
         if now - self._t_heartbeat >= self.heartbeat_s:
             self._t_heartbeat = now
-            self._tx(Command("heartbeat", 0, self.sid))
+            self._tx(Command("heartbeat", 0, self.sid, log_ack=self._log_ack))
         for seq, entry in list(self._pending.items()):
             cmd, t_first, t_last = entry
             if now - t_first > self.give_up_s:
@@ -289,14 +348,31 @@ class UdpGroundClient:
                 continue
             try:
                 status = json.loads(data.decode("utf-8"))
+                if "log_n" in status:
+                    self._take_log(int(status["lid"]), int(status["log_n"]), status["rec"])
+                    continue
                 acks = {int(seq): res for seq, res in status.pop("ack", {}).items()}
-            except (ValueError, UnicodeDecodeError, AttributeError):
+            except (ValueError, UnicodeDecodeError, AttributeError, KeyError, TypeError):
                 continue
             self.status, self.status_time = status, time.time()
             for seq, res in acks.items():
                 if self._pending.pop(seq, None) is not None:
                     self.results[seq] = res
         return self.status
+
+    def _take_log(self, lid, n, rec):
+        if lid != self._log_lid:   # a new robot run: its records count from 1
+            self._log_lid, self._log_ack, self._log_got = lid, 0, set()
+        if n <= self._log_ack or n in self._log_got:
+            return   # a resend of one we have
+        self._log_got.add(n)
+        while self._log_ack + 1 in self._log_got:
+            self._log_ack += 1
+            self._log_got.discard(self._log_ack)
+        if self._log_got and len(self._log_got) > LOG_KEEP:   # the robot dropped some: move on
+            self._log_ack = min(self._log_got) - 1
+        if self.log_sink is not None:
+            self.log_sink(rec)
 
     def pending(self):
         return {seq: entry[0] for seq, entry in self._pending.items()}
@@ -404,12 +480,42 @@ def _self_test():
     server.poll()
     assert server.leader() is None
 
+    # log records: delivered once each, in any order, resent until acked; a new session
+    # gets the header again
+    got = []
+    client3.log_sink = got.append
+    server.send_log({"kind": "start"}, header=True)
+    for i in range(5):
+        server.send_log({"kind": "plan", "i": i})
+    settle()
+    client3.poll_status()
+    assert [r["kind"] for r in got] == ["start"] + ["plan"] * 5, got
+    for e in list(server._log_out.values())[:2]:
+        e[1] = 0.0                    # "lost": resent with the next status
+    server.send_status({})
+    settle()
+    client3.poll_status()
+    assert len(got) == 6, "a resend was taken twice"
+    client3.tick(time.time() + 1.0)   # heartbeat with the ack
+    settle()
+    server.poll()
+    assert not server._log_out, "acked records still kept"
+    client4 = UdpGroundClient("127.0.0.1", server.port)
+    got4 = []
+    client4.log_sink = got4.append
+    client4.tick()
+    settle()
+    server.poll()
+    settle()
+    client4.poll_status()
+    assert [r["kind"] for r in got4] == ["start"], got4
+
     # an unacked command is given up
     seq3 = client.send("home")
     client.tick(time.time() + 1.5)
     assert client.results[seq3] == "timeout" and client.pending() == {}
 
-    for link in (server, client, client2, client3):
+    for link in (server, client, client2, client3, client4):
         link.close()
     print("remote_link self-test passed")
 
