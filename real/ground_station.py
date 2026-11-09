@@ -39,6 +39,10 @@ Controls: buttons under the video (grayed out while they would be refused).
                Not while the video is stale: the robot would pick from what it
                sees now, not from the frozen picture
 
+Wall map (under the video, right of the buttons; not on the video): the whole target
+wall from --board (calibration/wall_board.json: the four sheets, their tags and
+circles C1-C4, in blue), with the robot's target on it -- magenta, green once the rod touches it.
+
 The status lines under the buttons show the link (age of the last status from
 the robot), whether the arm is started, its path (with the followed target's
 number) and wall, and the last command's outcome ("not started": START first; "rc stop": the RC switch
@@ -48,6 +52,7 @@ says stop; "no leader arm data": the robot hears no leader frames). With
 """
 
 import argparse
+import json
 import os
 import threading
 import time
@@ -75,6 +80,91 @@ VIDEO_STALE_S = 1.0  # newest video frame older than this: show it as stale
 # minimum range, or the lens covered): the "TOO CLOSE" banner -- a warning only, the
 # robot does nothing about it. Measured with tools/measure_wall_distance.py. None: no warning.
 NEAR_WALL_M = 0.301
+# The wall map in the video's top-left corner: the wall's layout (tools.make_tag_board --wall;
+# the same file as the robot's calibration/wall_board.json) and the map's width (px at UI_W).
+BOARD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "calibration", "wall_board.json")
+MAP_W = 300
+
+
+class WallMap:
+    """The whole target wall, drawn small: its sheets, tags and circles from the layout file,
+    and the robot's target on it (status target_xy_mm, wall frame: +X right, +Y up)."""
+
+    def __init__(self, board):
+        self.board = board
+        ext = []
+        for s in board["sheets"].values():
+            (cx, cy), (w, h) = s["center_m"][:2], np.array(s["page_mm"]) / 1e3
+            ext += [(cx - w / 2, cy - h / 2), (cx + w / 2, cy + h / 2)]
+        (self.x0, self.y0), (self.x1, self.y1) = np.min(ext, axis=0), np.max(ext, axis=0)
+        self._base, self._w = None, None
+
+    def _px(self, x, y):
+        """Wall point (m) -> map pixel (float)."""
+        return (x - self.x0) * self._s, (self.y1 - y) * self._s
+
+    def _ipx(self, x, y):
+        u, v = self._px(x, y)
+        return round(u), round(v)
+
+    def _render(self, w):
+        """The static map, w px wide."""
+        b = self.board
+        self._w, self._s = w, w / (self.x1 - self.x0)
+        img = np.full((round((self.y1 - self.y0) * self._s), w, 3), 235, np.uint8)
+        k = w / MAP_W
+        for s in b["sheets"].values():
+            (cx, cy), (sw, sh) = s["center_m"][:2], np.array(s["page_mm"]) / 1e3
+            cv2.rectangle(img, self._ipx(cx - sw / 2, cy + sh / 2), self._ipx(cx + sw / 2, cy - sh / 2),
+                          (170, 170, 170), 1)
+        half = b["tag_size_m"] / 2
+        for t in b["tags"]:
+            x, y = t["xyz_m"][:2]
+            cv2.rectangle(img, self._ipx(x - half, y + half), self._ipx(x + half, y - half), (0, 0, 0), -1)
+        r = round(b["circle_diameter_m"] / 2 * self._s)
+        for c in b["circles"]:
+            p = self._ipx(*c["xyz_m"][:2])
+            cv2.circle(img, p, r, (220, 90, 20), max(1, round(1.5 * k)), cv2.LINE_AA)
+            cv2.circle(img, p, max(1, round(1.5 * k)), (220, 90, 20), -1, cv2.LINE_AA)
+            (tw, th), _ = cv2.getTextSize(c["name"], cv2.FONT_HERSHEY_SIMPLEX, 0.4 * k, 1)
+            cv2.putText(img, c["name"], (p[0] - tw // 2, p[1] + r - round(4 * k)),   # inside, under the center
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.4 * k, (220, 90, 20), 1, cv2.LINE_AA)
+        cv2.rectangle(img, (0, 0), (img.shape[1] - 1, img.shape[0] - 1), (255, 255, 255), max(1, round(2 * k)))
+        self._base = img
+
+    def height(self, w):
+        """The map's height in px when it is w px wide."""
+        return round((self.y1 - self.y0) * w / (self.x1 - self.x0))
+
+    def draw(self, frame, org, w, target_xy_mm=None, n=None, reached=False):
+        """Paste the map onto `frame` with its top-left at org, w px wide, with the target
+        (if any) on it -- magenta, green once reached; returns the map's bottom row."""
+        if self._w != w:
+            self._render(w)
+        img = self._base.copy()
+        k = w / MAP_W
+        if target_xy_mm is not None:
+            x, y = np.asarray(target_xy_mm, float) / 1e3
+            u, v = self._px(x, y)
+            inside = 0 <= u < img.shape[1] and 0 <= v < img.shape[0]
+            u, v = round(np.clip(u, 0, img.shape[1] - 1)), round(np.clip(v, 0, img.shape[0] - 1))
+            c = (0, 200, 0) if reached else (255, 0, 255)
+            cv2.drawMarker(img, (u, v), c, cv2.MARKER_CROSS, round(18 * k), max(2, round(2 * k)), cv2.LINE_AA)
+            cv2.circle(img, (u, v), round(8 * k), c, max(2, round(2 * k)), cv2.LINE_AA)
+            label = (f"#{n}" if n is not None else "") + ("" if inside else " off the wall")
+            (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.45 * k, 1)
+            gap = round(11 * k)
+            tx = u + gap if u + gap + tw < img.shape[1] - 2 else u - gap - tw   # right of it, or left at the edge
+            ty = v - gap if v - gap - th > 2 else v + gap + th                  # above it, or below at the top
+            cv2.rectangle(img, (tx - 2, ty - th - 2), (tx + tw + 2, ty + 3), (255, 255, 255), -1)
+            cv2.putText(img, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.45 * k, c, 1, cv2.LINE_AA)
+        x0, y0 = org
+        h, w = img.shape[:2]
+        h, w = min(h, frame.shape[0] - y0), min(w, frame.shape[1] - x0)
+        if h > 0 and w > 0:
+            frame[y0:y0 + h, x0:x0 + w] = img[:h, :w]
+            return y0 + h
+        return y0
 
 
 class LatestFrameReader:
@@ -194,7 +284,18 @@ def main():
     p.add_argument("--leader-id", default=None,
                    help="the leader arm's LeRobot calibration id (in calibration/lerobot/)")
     p.add_argument("--leader-hz", type=float, default=30.0, help="leader frames sent per second")
+    p.add_argument("--board", default=BOARD,
+                   help="the wall's layout for the map in the top-left corner (the robot's "
+                        "calibration/wall_board.json; 'none': no map)")
     args = p.parse_args()
+
+    wall_map = None
+    if args.board != "none":
+        try:
+            with open(args.board) as f:
+                wall_map = WallMap(json.load(f))
+        except (OSError, ValueError, KeyError) as e:
+            print(f"no wall map ({args.board}: {e})")
 
     if args.leader_port == "none":
         args.leader_port = None
@@ -274,10 +375,19 @@ def main():
                 _banner(frame, [f"TOO CLOSE  {dist:.2f} m ahead of the arm (limit {NEAR_WALL_M:.2f} m)" if dist > 0
                                 else "TOO CLOSE  no depth ahead: closer than the camera's range, or the lens covered",
                                 "move away from the wall manually"], y_banner, (0, 110, 230))
-
-            # --- buttons, enabled from the robot's latest status
+            # --- the wall map with the robot's target on it: its own panel at the bar's right
             k = frame.shape[1] / UI_W
-            bar = np.zeros((round(BAR_H * k), frame.shape[1], 3), np.uint8)
+            panel = None
+            if wall_map is not None:
+                pad, mw = round(BTN_PAD * k), round(MAP_W * k)
+                panel = np.zeros((wall_map.height(mw) + 2 * pad, mw + 2 * pad, 3), np.uint8)
+                tgt = status if status and fresh and status.get("selected") is not None else {}
+                wall_map.draw(panel, (pad, pad), mw, tgt.get("target_xy_mm"), tgt.get("selected"),
+                              bool(tgt.get("reached")))
+
+            # --- buttons, enabled from the robot's latest status (left of the map; rects in bar pixels)
+            bar_h = max(round(BAR_H * k), 0 if panel is None else panel.shape[0])
+            bar = np.zeros((bar_h, frame.shape[1] - (0 if panel is None else panel.shape[1]), 3), np.uint8)
             age = now - link.status_time if link.status_time is not None else None
             st = status if age is not None and age <= LINK_STALE_S else {}
             started = bool(st.get("started")) and st.get("rc") != "stop"
@@ -343,6 +453,9 @@ def main():
                          + "  ".join(f"{x:+.0f}" for x in streamer.q))
                 color3 = (255, 255, 0) if status and status.get("mode") == "teleop" else (255, 255, 255)
             line(2, line3, color3)
+            if panel is not None:
+                bar = np.hstack([bar, np.vstack([panel, np.zeros((bar_h - panel.shape[0],) + panel.shape[1:],
+                                                                  np.uint8)])])
             cv2.imshow(WIN, np.vstack([frame, bar]))
 
             key = cv2.waitKey(15) & 0xFF

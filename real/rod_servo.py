@@ -1377,6 +1377,10 @@ def main():
                 t_status = now
                 link.send_status(dict(
                     selected=target.n if target is not None else None,
+                    # for the ground station's wall map: the target in the wall frame (mm, as printed)
+                    target_xy_mm=None if target is None else [round(float(v) * 1e3, 1) for v in target.x[:2]],
+                    target_label=None if target is None else target.label,
+                    reached=target is not None and seq.state == "contact" and seq.reached,
                     target_visible=frame is not None, visible=[target.n] if target is not None and frame else [],
                     plan="teleop" if mode == "teleop" else seq.describe(), wall=wall is not None,
                     # for the ground station's "too close" warning only (tools.measure_wall_distance):
