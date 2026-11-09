@@ -372,7 +372,10 @@ and the arm's code refuses both. The arm's D435 is pinned by serial in
 `so101/camera_config.py` (`ARM_CAMERA_SERIAL` overrides it) and must run on
 USB 3: plug it straight into a Jetson port with a USB 3 cable (check:
 `tools.realsense_viewer --no-gui` says PASS; on USB 2 the camera fails with
-"Couldn't resolve requests").
+"Couldn't resolve requests"). Its color exposure is fixed and short against the
+drone's motion blur (5 ms, gain 128); tune it on site with
+`tools.realsense_viewer --exposure ... --gain ...` and pass the values as
+`ARM_COLOR_EXPOSURE` / `ARM_COLOR_GAIN` (0.1 ms units; `auto` for auto exposure).
 
 **Network (once per boot).** Herelink addresses: air unit 192.168.144.10,
 ground unit 192.168.144.11 (and 192.168.42.129 towards the laptop).
@@ -407,7 +410,8 @@ DisplayPort into the air unit's HDMI 1, so the controller sees the whole
 desktop with that window. gdm and AnyDesk keep running (don't stop gdm or use
 `nvdrmvideosink`: direct DRM output fights GNOME for the display).
 
-`servo` runs `real.rod_servo`: click a point of the tag board in the ground
+`servo` runs `real.rod_servo`: click a point of the target wall
+(`calibration/wall_board.pdf`, four Tabloid sheets; ROD_ARM_GUIDE.md) in the ground
 station and the rod holds 5 mm off it. With the leader arm on the laptop
 (`--leader-port`), START then TELEOP makes the arm follow it: its wrist roll
 turns B, its gripper handle tilts the rod (half open = straight); AUTO hands
@@ -432,7 +436,10 @@ loss).
 
 **Compute check next to VIO.** Each `perf:` line gives the loop rate, the mean
 ms per stage (`wait` for the camera = slack; `tags`, `wall` are the main
-CPU work) and how long the plans took. Compare with VIO running and stopped.
+CPU work) and how long the plans took, then `search %` (share of the image
+searched for tags: a few windows around the tags nearest the target, 100 after
+the board was lost) and `gray` (the image's mean brightness). Compare with VIO
+running and stopped.
 `tools/monitor_jetson.py` records the whole Jetson and plots it -- system CPU /
 RAM / GPU, CPU cores and RAM per group (rod_servo main, its planner, ffmpeg,
 the VIO container, desktop & remote, other), rod_servo's loop rate, and the

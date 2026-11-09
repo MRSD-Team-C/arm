@@ -16,8 +16,9 @@ conda activate lerobot     # every command below
 | Motor calibration file | lerobot loads `~/.cache/huggingface/lerobot/calibration/robots/so_follower/my_awesome_follower_arm.json`; `calibration/lerobot/` is the backup. Keep them identical, or `connect()` writes the stale one back to the servos. Never rerun the full lerobot calibrate (joints 1-4 would stop matching the URDF). |
 | Rod length | `L` = servo A's axis to the rod's face, in `models/so101_rod.urdf` (`rod_tip_joint` origin z, and the `rod_link` cylinder). Now **75 mm**. Change it there first if the rod changes, then recalibrate. |
 | Home pose | Torque off, pose the arm by hand clear of everything, wrist_roll near -90 deg: `python -m real.save_home_pose`. Redo after remounting the arm. |
-| Board | `calibration/target_board.pdf` (`python -m tools.make_tag_board --target`): two 40 mm tags 130 mm apart on the top row; below them 2 rows of 5 circles (i = -1..3, j = -1, -2), 60 mm grid, 40 mm across with the 10 mm face ring. The same print is used for calibration, `hover_test` and `rod_servo`; glue it flat to something rigid (glass, acrylic, aluminium). Print at 100 % ("actual size"), measure the tags and the 100 mm bar; if they differ, `python -m tools.make_tag_board --target --measured-tag-mm <tag> --measured-bar-mm <bar>` (rewrites only `target_board.json`). The current print is at 0.94: 37.6 mm tags. The older 13-circle `tag_board.pdf` still works with `--board calibration/tag_board.json`. |
-| Camera | D435 on a USB 3 port (USB 2 can't run the color + depth modes). |
+| Target wall | `calibration/wall_board.pdf` (`python -m tools.make_tag_board --wall`): 4 Tabloid pages (US 11 x 17 in, landscape), glued TL TR / BL BR (863.6 x 558.8 mm; each page shows its name and which side is up). Each sheet: four 50 mm tags (ids 10-25) at its quarter points, a 215.9 x 139.7 mm grid that runs on across the seams, and one 140 mm circle (C1-C4) between them, filled light blue to be seen from afar (light gray in black and white), with a white 10 mm face ring at its center. Larger than the camera's view, so tags stay in it while the drone moves. The visual servo (`rod_servo`, `measure_wall_distance`) works on this wall only. Print on Tabloid at 100 % ("actual size", no fit-to-page); check on each sheet the 100 mm bar, the 50 mm tags and the tag's black edge 82.95 mm from the left/right paper edge, 44.85 mm from the top/bottom (`python -m tools.check_tag_board_print` reads the tag size from the camera). If they differ, `python -m tools.make_tag_board --wall --measured-tag-mm <tag> --measured-bar-mm <bar>` (rewrites only `wall_board.json`; each sheet scaled about its center). **Gluing**: align the printed marks, not the paper edges (a printer may shift its content by a millimeter or two): the four quarter rings at the seam cross make two whole rings, and at each seam's outer end the two half circles make one circle with a straight line through it. Let the paper overlap or gap where the marks ask for it. Flat on a flat wall. No recalibration: k is the camera's. |
+| Calibration board | `calibration/target_board.pdf` (`python -m tools.make_tag_board --target`): the A4 board for calibration only -- `collect_tag_calibration` and its check `hover_test` use it: two 40 mm tags 130 mm apart on the top row; below them 2 rows of 5 circles (i = -1..3, j = -1, -2), 60 mm grid, 40 mm across with the 10 mm face ring. Glue it flat to something rigid (glass, acrylic, aluminium). The current print is at 0.94: 37.6 mm tags (`--target --measured-tag-mm 37.6 --measured-bar-mm 94`). |
+| Camera | D435 on a USB 3 port (USB 2 can't run the color + depth modes). `rod_servo` fixes the color exposure, short against motion blur: 5 ms, gain 128 by default (`so101/camera_config.py`; units 0.1 ms, checked: 500 drops the camera to 20 fps). In good indoor light that gave a mean gray of 94 at 30 fps (auto exposure: 113). Tune it where you fly: `python -m tools.realsense_viewer --width 1280 --height 720 --exposure 50 --gain 128` (sharp tags while moving, mean gray above ~40), then set `ARM_COLOR_EXPOSURE` / `ARM_COLOR_GAIN` (passed through by `compose.yaml`; `auto` for auto exposure). The calibration scripts keep the camera's auto exposure. Geometry is unchanged: no recalibration. |
 
 ## 2. Calibration (camera -> base, joint zero offsets)
 
@@ -71,9 +72,12 @@ python -m real.rod_servo --remote udp:5005 --display none         # with real.gr
 python -m real.arm_guard -- --remote udp:5005 --display none      # same, home even if rod_servo crashes
 ```
 
-It reads `calibration/target_board.json`, the board the calibration is collected
-on (`--board` for another layout; k is the camera's, so a calibration carries over
-to another board as long as each board's JSON gives its own tags as printed).
+It reads `calibration/wall_board.json`, the 2 x 2 wall (`--board` for another
+JSON of it, e.g. as measured; the calibration from the A4 board carries over: k is
+the camera's, as long as each JSON gives its own tags as printed). Any tags of the board in view place the target, also while the target
+itself is out of view. Each frame it searches only windows around the 3 tags
+predicted nearest the target (the whole frame only after losing the board), and
+lays the board onto the depth wall where those tags are, not at the board's origin.
 
 Window controls: click a circle or board point = target; `0` / `r` release;
 `w` drop and re-acquire the wall; Esc back out, go home, quit.
@@ -95,11 +99,12 @@ the tags only place the point within it.
 
 | Where | Line | Meaning |
 |---|---|---|
-| HUD | `tags vs depth wall: x mm, y deg` | Should be within a few mm / deg. Large: recalibrate, or the board isn't flat. |
+| HUD | `tags vs depth wall: x mm, y deg` | At the tags in view, as checked. Should be within a few mm / deg (still, 3 tags: ~1 mm, 0.2 deg; 1 tag: ~2 mm, 2 deg). Past 15 mm / 10 deg: `-- disagree, board not used`. |
+| Terminal | `disagree: ... mm, ... deg ...; this frame's tags alone ...; tags [...], arm <state>` | Why a frame was not used (at most once a second). The filtered numbers off but the frame's own fine: the wall or camera moved faster than the filter follows. Both off with 1 tag: that tag's tilt (occluded, blurred). Distance off with all tags: the depth wall is on something else (re-acquired after 15 frames). |
 | HUD | `model face: ... off the surface` | Where the model (from the joint readings) puts the rod. |
 | Terminal | `settled -- face X mm off the wall ... command - reading deg [...]` | Once per contact: the real gap by the readings, and each joint's sag. |
 | Terminal | `WARNING: command past the joint limits, clamped` | A command was cut at a joint limit. |
-| Terminal | `perf: ... fps / ms per stage / plans` | Every 5 s (`--perf-s`). |
+| Terminal | `perf: ... fps / ms per stage / plans \| search % gray` | Every 5 s (`--perf-s`). `search %`: share of the image searched for tags (whole frame = 100 after a loss). `gray`: the image's mean; below ~40 the fixed exposure is too dark. |
 
 ## 4. Troubleshooting
 
