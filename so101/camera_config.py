@@ -1,9 +1,11 @@
-"""RealSense stream settings shared by real/collect_calibration_data.py and
-real/visual_servo.py.
+"""RealSense stream settings shared by the camera scripts (start_camera).
 
-Both scripts must see the camera the same way: the camera->robot calibration
-is fit on points detected with these settings, so servoing with different
-ones silently degrades accuracy. Recalibrate after changing anything here.
+They must see the camera the same way: the camera->robot calibration is fit on
+points detected with these settings, so servoing with different ones silently
+degrades accuracy. Recalibrate after changing the stream modes. The color
+exposure changes brightness and blur only, not the geometry: the visual servo
+runs with a fixed short one (COLOR_EXPOSURE, COLOR_GAIN), everything else (the
+calibration) with the camera's auto exposure.
 """
 
 import os
@@ -31,9 +33,47 @@ DEPTH_MODE = (848, 480, 30)
 # is ~920 px, so lengths scale by 1.5 and areas by 2.25.
 DETECTOR_KWARGS = dict(min_area=675.0, min_radius=30.0, consistency_px=90.0)
 
+# Color exposure, fixed and short: the camera rides on the drone, and the motion blur of
+# a long auto exposure (indoors often 15-30 ms) smears the tags' bits. The blur is the
+# image speed times the exposure: at 30 deg/s (~480 px/s) 20 ms is ~10 px, a whole
+# module of a 50 mm tag at 0.4 m; 5 ms is ~2.4 px. The gain makes up for the light, and
+# its noise matters far less to the tags than blur does. Depth is not affected (other
+# sensor). ARM_COLOR_EXPOSURE is in the color sensor's unit, 0.1 ms on the D435's RGB
+# camera (UVC; checked 2026-11-09: 500 drops it to 20 fps, 1000 to 10), so 50 = 5 ms;
+# "auto" for the camera's auto exposure. ARM_COLOR_GAIN: the gain with a fixed exposure
+# (D435 RGB: 0-128, default 64). In good indoor light 50 / 128 gave a mean gray of 94
+# (auto: 113) at 30 fps. Tune both with python -m tools.realsense_viewer --exposure 50
+# --gain 128; rod_servo's perf line shows the image's mean gray (too dark below ~40).
+COLOR_EXPOSURE = os.environ.get("ARM_COLOR_EXPOSURE", "50")
+COLOR_GAIN = os.environ.get("ARM_COLOR_GAIN", "128")
 
-def start_camera():
-    """Start color + depth streams, with depth to be aligned to color.
+
+def set_color_exposure(profile, exposure=COLOR_EXPOSURE, gain=COLOR_GAIN):
+    """Fixed exposure and gain on the started pipeline's color sensor, or exposure "auto":
+    auto exposure and the default gain. The camera keeps these until they are set again
+    (across runs), hence "auto" set explicitly. Values outside the sensor's range are
+    clamped. Returns a line to print."""
+    sensor = profile.get_device().first_color_sensor()
+    if str(exposure).strip().lower() == "auto":
+        # gain first: on the D435 setting the gain turns auto exposure off
+        sensor.set_option(rs.option.gain, sensor.get_option_range(rs.option.gain).default)
+        sensor.set_option(rs.option.enable_auto_exposure, 1)
+        return "color exposure: auto"
+    sensor.set_option(rs.option.enable_auto_exposure, 0)
+    if sensor.supports(rs.option.auto_exposure_priority):
+        sensor.set_option(rs.option.auto_exposure_priority, 0)   # never drop the frame rate for light
+    for option, value in ((rs.option.exposure, exposure), (rs.option.gain, gain)):
+        r = sensor.get_option_range(option)
+        sensor.set_option(option, float(min(max(float(value), r.min), r.max)))
+    return (f"color exposure fixed: {sensor.get_option(rs.option.exposure):g} "
+            f"(x0.1 ms on the D435), gain {sensor.get_option(rs.option.gain):g} "
+            f"(ARM_COLOR_EXPOSURE / ARM_COLOR_GAIN; auto: ARM_COLOR_EXPOSURE=auto)")
+
+
+def start_camera(exposure="auto", gain=COLOR_GAIN):
+    """Start color + depth streams, with depth to be aligned to color. The color exposure:
+    the camera's auto exposure (default), or fixed with `gain` (set_color_exposure; the
+    visual servo passes COLOR_EXPOSURE, COLOR_GAIN).
 
     Returns (pipeline, align, intrinsics, depth_scale). `intrinsics` are the
     color stream's, which match depth frames after `align.process`.
@@ -44,6 +84,9 @@ def start_camera():
     config.enable_stream(rs.stream.color, *COLOR_MODE[:2], rs.format.bgr8, COLOR_MODE[2])
     config.enable_stream(rs.stream.depth, *DEPTH_MODE[:2], rs.format.z16, DEPTH_MODE[2])
     profile = pipeline.start(config)
+    line = set_color_exposure(profile, exposure, gain)
+    if str(exposure).strip().lower() != "auto":
+        print(line)
     depth_scale = profile.get_device().first_depth_sensor().get_depth_scale()
     intr = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
     align = rs.align(rs.stream.color)

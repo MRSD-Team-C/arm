@@ -32,6 +32,8 @@ services:
     environment:
       - ARM_MAVLINK_URL     # RC emergency stop endpoint; unset = no RC trigger
       - ARM_CAMERA_SERIAL   # another arm camera than so101/camera_config.py's default
+      - ARM_COLOR_EXPOSURE  # fixed color exposure, 0.1 ms units (default 50 = 5 ms), or auto
+      - ARM_COLOR_GAIN      # color gain with the fixed exposure (default 128)
     volumes:
       - /dev:/dev
       - /run/udev:/run/udev:ro

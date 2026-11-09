@@ -18,6 +18,10 @@ Usage:
   python -m tools.realsense_viewer --width 1280 --height 720 --fps 30
   python -m tools.realsense_viewer --no-depth
   python -m tools.realsense_viewer --no-gui
+  python -m tools.realsense_viewer --width 1280 --height 720 --exposure 50 --gain 128
+      # tune the fixed color exposure (0.1 ms units; "auto") and gain the servo uses:
+      # short enough for sharp tags while the drone moves, bright enough to see them;
+      # then export ARM_COLOR_EXPOSURE / ARM_COLOR_GAIN (so101/camera_config.py)
 """
 
 import argparse
@@ -29,7 +33,8 @@ import cv2
 import numpy as np
 import pyrealsense2 as rs
 
-from so101.camera_config import CAMERA_SERIAL, COLOR_MODE, DEPTH_MODE
+from so101.camera_config import (CAMERA_SERIAL, COLOR_EXPOSURE, COLOR_GAIN, COLOR_MODE, DEPTH_MODE,
+                                 set_color_exposure)
 
 # USB 2 links cannot carry the larger modes, so try progressively cheaper ones.
 FALLBACK_MODES = [(640, 480, 30), (640, 480, 15), (640, 480, 6), (424, 240, 30), (424, 240, 15)]
@@ -136,6 +141,9 @@ def main():
     parser.add_argument("--max-depth", type=float, default=2.0, help="depth colormap range in meters")
     parser.add_argument("--no-gui", action="store_true",
                         help="no window: check the connection and visual_servo's stream modes instead")
+    parser.add_argument("--exposure", default=COLOR_EXPOSURE,
+                        help="color exposure, 0.1 ms units, or auto (default: the servo's, ARM_COLOR_EXPOSURE)")
+    parser.add_argument("--gain", default=COLOR_GAIN, help="color gain with a fixed exposure (ARM_COLOR_GAIN)")
     args = parser.parse_args()
     if args.no_gui:
         return check()
@@ -154,6 +162,7 @@ def main():
           f"usb={dev.get_info(rs.camera_info.usb_type_descriptor)}")
 
     pipeline, profile = start_pipeline(args.width, args.height, args.fps, use_depth)
+    print(set_color_exposure(profile, args.exposure, args.gain))
 
     color_intr = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
     print(f"Color intrinsics: fx={color_intr.fx:.2f} fy={color_intr.fy:.2f} "
@@ -218,7 +227,7 @@ def main():
             t_now = time.time()
             fps_est = 0.9 * fps_est + 0.1 * (1.0 / max(t_now - t_prev, 1e-6))
             t_prev = t_now
-            cv2.putText(view, f"{fps_est:4.1f} fps", (10, 25),
+            cv2.putText(view, f"{fps_est:4.1f} fps   mean gray {color[::8, ::8].mean():.0f}", (10, 25),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
 
             cv2.imshow(win, view)
