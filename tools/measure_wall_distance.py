@@ -30,7 +30,7 @@ from collections import deque
 import cv2
 import numpy as np
 
-from real.rod_common import CALIB_PATH, TARGET_BOARD_PATH, Calibration
+from real.rod_common import CALIB_PATH, WALL_BOARD_PATH, Calibration
 
 WIN = "Wall distance"
 KEEP_S = 3.0   # the printed result: median over this many last seconds
@@ -39,7 +39,7 @@ KEEP_S = 3.0   # the printed result: median over this many last seconds
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--calib", default=CALIB_PATH)
-    p.add_argument("--board", default=TARGET_BOARD_PATH, help="the board's layout, as rod_servo --board")
+    p.add_argument("--board", default=WALL_BOARD_PATH, help="the board's layout, as rod_servo --board")
     p.add_argument("--seconds", type=float, default=0.0, help="stop after this long (0: on q / Esc / Ctrl-C)")
     p.add_argument("--display", choices=("window", "none"),
                    default="window" if os.environ.get("DISPLAY") else "none")
@@ -47,8 +47,8 @@ def main():
 
     import pyrealsense2 as rs
 
-    from real.collect_tag_calibration import board_pose, tag_corners
     from so101.apriltag_grid import AprilTagDetector, camera_matrix
+    from so101.board import board_pose, tag_corners, tags_center
     from so101.camera_config import start_camera
     from so101.wall_collision import WallTracker, depth_to_points
 
@@ -78,8 +78,10 @@ def main():
             depth_m = np.asanyarray(depth_frame.get_data()).astype(np.float32) * depth_scale
             now = time.time()
             ahead = calib.depth_ahead_m(depth_m)
-            bp = board_pose(detector.detect(color, intr), corners, intr, K)
-            anchor = calib.to_cam_metric(calib.to_base(bp[1])) if bp is not None else None   # the board's origin
+            bp = board_pose(detector.detect(color, intr, pose=False), corners, intr, K)
+            # the wall fit goes through the board where its tags in view are (as rod_servo's)
+            anchor = (calib.to_cam_metric(calib.to_base(bp[0] @ tags_center(corners, bp[3]) + bp[1]))
+                      if bp is not None else None)
             wall = tracker.update(depth_to_points(depth_m, depth_intr, stride=5) @ depth_R + depth_t, anchor)
             wall_m = float(wall.distance(np.zeros(3))) if wall is not None else None
             if ahead:

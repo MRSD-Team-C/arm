@@ -2,13 +2,19 @@
 face --contact-offset (8 mm) off a clicked point, perpendicular to the
 surface, and follow it while the board moves.
 
-Target: click a circle of the target board (calibration/target_board.json,
-tools.make_tag_board --target; --board picks another) or any other point of the
-board's plane. The board pose comes from all visible tags at their
-printed positions (as in real/calibrate_tag_robot.py), through
-calibration/tag_robot_calibration.json (camera->base, tag scale, joint zero
-offsets in software). The target is kept in board coordinates, so it moves
-with the board.
+Target: click a circle (C1-C4) of the target wall (calibration/wall_board.json:
+four Tabloid sheets, tools.make_tag_board --wall; so101.board) or any other point of
+its plane. The wall's pose comes from all visible tags at their printed
+positions, through calibration/tag_robot_calibration.json (camera->base, tag
+scale, joint zero offsets in software; collected on the A4 calibration board --
+k is the camera's, so it carries over). The target is kept in wall coordinates,
+so it moves with the wall, and is still placed while it is out of view, as long
+as some of the wall's tags are in it.
+
+Tags (TagWindows): with the board's map and the last pose, each tag's place in
+the next frame is predicted, and only small windows around the few tags
+nearest the target are searched -- the cost doesn't grow with the board. The
+whole frame only after a frame without the board.
 
 Wall: the collision surface is the real wall, re-fit from the D435 depth every
 frame (so101.wall_collision.WallTracker): acquired through the board as soon as
@@ -18,6 +24,9 @@ The board frame is laid onto it (snap_to_wall): the approach direction is the
 wall's normal and the contact point lies on the wall, so the contact is planned
 against the plane it is checked against, and one tag's tilt (the other hidden,
 by the arm too) moves neither; the tags only place the target within the wall.
+This is done where the tags in view are (BoardFrame.pivot), not at the board's
+origin: on the wall that can be half a meter away, and a tag tilt of a degree
+or two would put it centimeters off the wall there.
 Where tags and wall disagree (WALL_AGREE_DEG / WALL_AGREE_M) the board is not
 used; for WALL_DISAGREE_FRAMES in a row, the wall is dropped and re-acquired.
 The calibration's tag scale should come from the depth (calibrate_tag_robot
@@ -112,13 +121,12 @@ import signal
 import time
 from concurrent.futures import Future, ProcessPoolExecutor
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 
 import cv2
 import numpy as np
 
-from real.rod_common import (CALIB_PATH, PORT, TARGET_BOARD_PATH, Calibration, PlanError, count_work,
-                              plan_contact)
+from real.rod_common import CALIB_PATH, PORT, WALL_BOARD_PATH, Calibration, PlanError, count_work, plan_contact
 from so101.ik import ik_approach
 from so101.wall_collision import ArmCollisionModel, densify, plan_line, plan_to_joints
 
@@ -187,15 +195,21 @@ class Params:
 class Target:
     n: int              # shown on screen and on the ground station's button
     x: np.ndarray       # board frame (as printed), m
-    label: str          # "(i,j)" for a circle, "board (x, y) mm" otherwise
+    label: str          # "C1" for a circle, "board (x, y) mm" otherwise
 
 
 @dataclass
 class BoardFrame:
-    """Board pose in the base frame: x_base = t + k R x_board."""
+    """Board pose in the base frame: x_base = t + k R x_board.
+
+    pivot: the board point (board frame) the tags that gave this pose are around
+    (so101.board.tags_center), where the pose is the most accurate: a tilt error moves
+    a point by the tilt times its distance from there. Checks against the depth wall
+    and the snap onto it are done there, not at the origin."""
     R: np.ndarray
     t: np.ndarray
     k: float = 1.0
+    pivot: np.ndarray = field(default_factory=lambda: np.zeros(3))
 
     def point(self, x):
         return self.t + self.k * (self.R @ np.asarray(x, dtype=float))
@@ -205,6 +219,11 @@ class BoardFrame:
         """Out of the printed face, toward the camera and the arm."""
         return self.R[:, 2]
 
+    @property
+    def anchor(self):
+        """The pivot in the base frame."""
+        return self.point(self.pivot)
+
 
 def _angle_deg(a, b):
     return math.degrees(math.acos(float(np.clip(np.dot(a, b), -1.0, 1.0))))
@@ -212,24 +231,29 @@ def _angle_deg(a, b):
 
 def snap_to_wall(frame, wall, cam):
     """The board frame laid onto the depth wall, or None where the two disagree by more
-    than WALL_AGREE_DEG / WALL_AGREE_M.
+    than WALL_AGREE_DEG / WALL_AGREE_M (at the frame's pivot).
 
-    Its normal is turned onto the wall's and its origin moved along the camera ray
-    (from cam, the camera's position in the base frame) onto the wall. The wall is a
-    fit to thousands of depth points and the arm's clearance is checked against it,
-    so the contact pose is planned against the same plane; the tags only place the
-    target within it, and a single tag's tilt doesn't move the target."""
+    Its normal is turned onto the wall's and its pivot -- where the tags in view are --
+    moved along the camera ray (from cam, the camera's position in the base frame) onto
+    the wall. The wall is a fit to thousands of depth points and the arm's clearance is
+    checked against it, so the contact pose is planned against the same plane; the tags
+    only place the target within it, and a single tag's tilt doesn't move the target.
+    Done at the origin instead, a tilt error would move the target by the tilt times the
+    origin's distance from the tags along the ray: on the 2 x 2 wall, 2 deg and 0.6 m
+    put it ~3 cm off (and the origin 2 cm off the wall, failing the check)."""
     a, b = frame.normal, wall.n
-    if _angle_deg(a, b) > WALL_AGREE_DEG or abs(wall.distance(frame.t)) > WALL_AGREE_M:
+    p = frame.anchor
+    if _angle_deg(a, b) > WALL_AGREE_DEG or abs(wall.distance(p)) > WALL_AGREE_M:
         return None
     v, c = np.cross(a, b), float(a @ b)
     vx = np.array([[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]])
     turn = np.eye(3) + vx + vx @ vx / (1.0 + c)     # a onto b
-    ray = frame.t - cam
+    ray = p - cam
     if abs(float(b @ ray)) < 1e-6:
         return None
     s = float(b @ (wall.p0 - cam)) / float(b @ ray)
-    return BoardFrame(turn @ frame.R, cam + s * ray, frame.k)
+    R = turn @ frame.R
+    return BoardFrame(R, cam + s * ray - frame.k * (R @ frame.pivot), frame.k, frame.pivot)
 
 
 # ------------------------------------------------------------ planning
@@ -716,7 +740,7 @@ def pick_target(u, v, n, pose, board, circle_uv, intr):
         k = int(np.argmin(d))
         if d[k] < CLICK_PX:
             c = board["circles"][k]
-            return Target(n, np.array(c["xyz_m"], dtype=float), f"({c['i']},{c['j']})")
+            return Target(n, np.array(c["xyz_m"], dtype=float), c["name"])
     R_n, t_n = pose
     ray = np.array(rs.rs2_deproject_pixel_to_point(intr, [float(u), float(v)], 1.0))
     denom = R_n[:, 2] @ ray
@@ -731,8 +755,9 @@ def pick_target(u, v, n, pose, board, circle_uv, intr):
 
 
 def draw_overlay(img, intr, calib, chain, q, dets, corners, pose, board, circle_uv, target, seq, wall,
-                 frame, tag_frame, facing_away, fps, local):
-    """frame: the board on the depth wall (what the arm uses); tag_frame: from the tags alone."""
+                 frame, tag_frame, facing_away, fps, local, windows=()):
+    """frame: the board on the depth wall (what the arm uses); tag_frame: from the tags alone;
+    windows: where the tags were searched (TagWindows), drawn on the local view only."""
     from so101.apriltag_grid import project_points
 
     def text(s, y, color):
@@ -762,6 +787,8 @@ def draw_overlay(img, intr, calib, chain, q, dets, corners, pose, board, circle_
         cv2.circle(img, tuple(b), 5, (0, 255, 0), -1, cv2.LINE_AA)
     if not local:
         return
+    for x0, y0, x1, y1 in windows:
+        cv2.rectangle(img, (x0, y0), (x1 - 1, y1 - 1), (160, 160, 160), 1)
     lines = [(f"arm: {seq.describe()}", (255, 0, 255))]
     if target is not None:
         s = f"target #{target.n} {target.label}"
@@ -776,9 +803,8 @@ def draw_overlay(img, intr, calib, chain, q, dets, corners, pose, board, circle_
     else:
         s = f"wall: n {wall.n.round(2)}"
         if tag_frame is not None:
-            p = tag_frame.point(target.x) if target is not None else tag_frame.t
             tilt = math.degrees(math.acos(min(1.0, abs(float(wall.n @ tag_frame.normal)))))
-            s += f"   tags vs depth wall: {wall.distance(p) * 1e3:+.1f} mm, {tilt:.1f} deg"
+            s += f"   tags vs depth wall: {wall.distance(tag_frame.anchor) * 1e3:+.1f} mm, {tilt:.1f} deg"
             if frame is None:
                 s += " -- disagree, board not used"
         lines.append((s, (0, 255, 255)))
@@ -795,6 +821,13 @@ class Perf:
 
     def __init__(self, every_s):
         self.every_s, self.t0, self.n, self.ms, self.t = every_s, time.time(), 0, {}, None
+        self.notes = {}
+
+    def note(self, key, value):
+        """A value averaged over the period and printed after the stages (e.g. the image's gray)."""
+        acc = self.notes.setdefault(key, [0.0, 0])
+        acc[0] += value
+        acc[1] += 1
 
     def lap(self, stage=None):
         t = time.perf_counter()
@@ -811,8 +844,10 @@ class Perf:
         stages = "  ".join(f"{k} {v / self.n:.1f}" for k, v in self.ms.items())
         plans = (f"  | plans {len(plan_s)}: mean {np.mean(plan_s):.2f} s, max {max(plan_s):.2f} s"
                  if plan_s else "")
-        print(f"perf: {self.n / (now - self.t0):.1f} fps | ms/frame {stages}{plans}", flush=True)
-        self.t0, self.n, self.ms = now, 0, {}
+        notes = "".join(f"  {k} {v / n:.0f}" for k, (v, n) in self.notes.items() if n)
+        print(f"perf: {self.n / (now - self.t0):.1f} fps | ms/frame {stages}{plans}"
+              + (f" |{notes}" if notes else ""), flush=True)
+        self.t0, self.n, self.ms, self.notes = now, 0, {}, {}
         plan_s.clear()
 
 
@@ -841,35 +876,87 @@ class PlanLog:
         self.f.close()
 
 
-class TagRoi:
-    """Where to look for the tags next: around the last ones found, a tag side out on
-    every side (the same pixels, so the same corners, in a fraction of the frame); the
-    whole frame every `full_every` frames, and after a search that found none."""
+class TagWindows:
+    """Where to look for the board's tags in the next frame. From the board's map (every
+    tag's corners, so101.board.tag_corners) and the last pose, each tag's place is
+    predicted -- moved on by the image motion between the last two frames -- and windows
+    around the tags nearest the target (or the image's middle) are searched, nearest
+    first, until `want` tags are found or `max_windows` were searched. A window is the
+    predicted square, a margin out on every side (half a tag side, at least
+    min_margin_px, and more while the image moves fast). The whole frame only after a
+    frame without the board.
 
-    def __init__(self, width, height, full_every=15, min_margin_px=60):
-        self.w, self.h, self.full_every, self.min_margin_px = width, height, full_every, min_margin_px
-        self.n, self.box = 0, None
+    The pose needs a few tags near the target, not every tag in view: the work stays a
+    few small windows however many tags the board has (the whole frame on the 2 x 2
+    wall, where tags are everywhere in it), and the nearest tags place the target best.
+    The window's corner is aligned as in AprilTagDetector.detect, so the corners match
+    a whole-frame search."""
 
-    def next(self):
-        self.n += 1
-        return None if self.box is None or self.n % self.full_every == 0 else self.box
+    def __init__(self, corners, want=3, max_windows=6, min_margin_px=40):
+        self.ids = list(corners)
+        self.known = set(self.ids)
+        self.pts = np.vstack([corners[i] for i in self.ids])      # (4N, 3), board frame
+        self.want, self.max_windows, self.min_margin_px = want, max_windows, min_margin_px
+        self.pose = None           # (R, t) board -> camera, last frame
+        self.centers = {}          # tag id -> image center, last frame
+        self.shift = np.zeros(2)   # the tags' image motion over the last frame, px
+        self.windows = []          # this frame's windows (x0, y0, x1, y1)
+        self.searched = 0.0        # fraction of the image searched this frame
 
-    def update(self, dets):
-        if not dets:
-            self.box = None
-            return
-        pts = np.vstack([d.corners for d in dets])
-        side = max(np.ptp(d.corners, axis=0).max() for d in dets)
-        m = max(self.min_margin_px, side)
-        (x0, y0), (x1, y1) = pts.min(axis=0) - m, pts.max(axis=0) + m
-        self.box = (max(0, int(x0)), max(0, int(y0)), min(self.w, int(x1) + 1), min(self.h, int(y1) + 1))
+    def detect(self, detector, img, intr, focus=None):
+        """The tags in img (TagPose, ids and corners only). focus: a board point (the
+        target) whose tags are searched first."""
+        from so101.apriltag_grid import project_points
+
+        h, w = img.shape[:2]
+        self.windows = []
+        if self.pose is None:
+            self.searched = 1.0
+            return detector.detect(img, intr, pose=False)
+        R, t = self.pose
+        uv = project_points(intr, self.pts @ R.T + t).reshape(-1, 4, 2) + self.shift
+        lo, hi = uv.min(axis=1), uv.max(axis=1)
+        inside = (np.all(np.isfinite(uv), axis=(1, 2)) & np.all(lo >= 2, axis=1)
+                  & (hi[:, 0] <= w - 3) & (hi[:, 1] <= h - 3))
+        f = np.array([w / 2, h / 2])
+        if focus is not None:
+            fu = project_points(intr, R @ np.asarray(focus, dtype=float) + t)[0] + self.shift
+            f = fu if np.all(np.isfinite(fu)) else f
+        dist = np.linalg.norm(uv.mean(axis=1) - f, axis=1)
+        found, area = {}, 0
+        for k in [k for k in np.argsort(dist) if inside[k]]:
+            if len(found) >= self.want or len(self.windows) >= self.max_windows:
+                break
+            if self.ids[k] in found:     # already in an earlier window
+                continue
+            m = max(self.min_margin_px, 0.5 * float(np.max(hi[k] - lo[k])), 1.5 * float(np.linalg.norm(self.shift)))
+            box = (max(0, int(lo[k, 0] - m)), max(0, int(lo[k, 1] - m)),
+                   min(w, int(hi[k, 0] + m) + 1), min(h, int(hi[k, 1] + m) + 1))
+            self.windows.append(box)
+            area += (box[2] - box[0]) * (box[3] - box[1])
+            for d in detector.detect(img, intr, roi=box, pose=False):
+                if d.id in self.known and d.id not in found:
+                    found[d.id] = d
+        self.searched = area / float(w * h)
+        return list(found.values())
+
+    def update(self, dets, bp):
+        """After so101.board.board_pose on this frame's tags: bp (R, t, err, ids) or None."""
+        centers = {d.id: d.corners.mean(axis=0) for d in dets}
+        common = [i for i in centers if i in self.centers]
+        if bp is None:
+            self.shift = np.zeros(2)
+        elif common:
+            self.shift = np.mean([centers[i] - self.centers[i] for i in common], axis=0)
+        self.centers = centers
+        self.pose = None if bp is None else (bp[0], bp[1])
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     g = p.add_argument_group("target")
     g.add_argument("--calib", default=CALIB_PATH)
-    g.add_argument("--board", default=TARGET_BOARD_PATH, help="the board's layout (tools.make_tag_board)")
+    g.add_argument("--board", default=WALL_BOARD_PATH, help="the target wall's layout (tools.make_tag_board --wall)")
     g.add_argument("--smoothing", type=float, default=0.3, help="EMA weight on the new board pose (0-1)")
     g.add_argument("--keep-target-s", type=float, default=10.0,
                    help="keep the target this long after the board was last seen")
@@ -951,7 +1038,6 @@ def main():
             p.error(f"--video-out {args.video_out!r}: expected raw:PORT")
         raw_port = int(port)
 
-    from real.collect_tag_calibration import board_pose, tag_corners
     from real.home_pose import load_home, move_to_home
     import traceback
 
@@ -963,8 +1049,9 @@ def main():
     from real.tag_servo import PoseFilter
     from real.video_stream import H264UdpStreamer, MjpegServer, RawFrameServer
     from so101.apriltag_grid import AprilTagDetector, camera_matrix, project_points
+    from so101.board import board_pose, tag_corners, tags_center
     import pyrealsense2 as rs
-    from so101.camera_config import start_camera
+    from so101.camera_config import COLOR_EXPOSURE, COLOR_GAIN, start_camera
     from so101.wall_collision import WallTracker, arm_skeleton, depth_to_points
 
     board = json.load(open(args.board))
@@ -973,7 +1060,7 @@ def main():
     # board to this one as long as each JSON gives its own board's tags as printed.
     print(f"board: {args.board}, {len(board['circles'])} circles, {board['tag_size_m'] * 1e3:.2f} mm tags"
           + ("" if "print" in board else " (design size: measure the print; if it differs, describe it with "
-             "tools.make_tag_board [--target] --measured-tag-mm ... --measured-bar-mm ...)"))
+             "tools.make_tag_board --wall --measured-tag-mm ... --measured-bar-mm ...)"))
     chain, off, lo, hi = calib.chain()
     names = chain.names
     print(f"calibration: {calib.summary}")
@@ -1010,15 +1097,15 @@ def main():
     # No depth-to-color alignment (~12 ms a frame on the Jetson): the wall only needs a
     # sparse point cloud, deprojected from the raw depth image and moved into the color
     # camera's frame with the factory extrinsics.
-    pipeline, _, intr, depth_scale = start_camera()
+    pipeline, _, intr, depth_scale = start_camera(COLOR_EXPOSURE, COLOR_GAIN)   # fixed, short: motion blur
     depth_profile = pipeline.get_active_profile().get_stream(rs.stream.depth).as_video_stream_profile()
     depth_intr = depth_profile.get_intrinsics()
     ex = depth_profile.get_extrinsics_to(pipeline.get_active_profile().get_stream(rs.stream.color))
     depth_R, depth_t = np.array(ex.rotation).reshape(3, 3), np.array(ex.translation)  # p_color = p @ R + t
     K = camera_matrix(intr)
     detector = AprilTagDetector(board["tag_size_m"])
-    tag_roi = TagRoi(intr.width, intr.height)
     corners = tag_corners(board)
+    tag_windows = TagWindows(corners)
     circle_pts = np.array([c["xyz_m"] for c in board["circles"]])
     tracker = WallTracker(calib.R, calib.t)
     pose_filter = PoseFilter(args.smoothing)
@@ -1075,6 +1162,7 @@ def main():
 
     target, next_n, last_seen = None, 1, None
     disagree = 0   # frames in a row the board's tags and the depth wall disagree
+    t_disagree_log = 0.0
     trusted_wall = None   # the depth wall the last time the board agreed with it: what the arm plans against
     alert = None   # (text, time): the last target given up on, for the ground station
     fps, t_prev, t_status = 0.0, time.time(), 0.0
@@ -1097,18 +1185,20 @@ def main():
             h, w = color.shape[:2]
 
             # --- board
-            dets = detector.detect(color, intr, roi=tag_roi.next())
-            tag_roi.update(dets)
+            dets = tag_windows.detect(detector, color, intr, target.x if target is not None else None)
             bp = board_pose(dets, corners, intr, K)
+            tag_windows.update(dets, bp)
             perf.lap("tags")
+            perf.note("search %", 100 * tag_windows.searched)
+            perf.note("gray", float(color[::16, ::16].mean()))   # too dark (< ~40): longer exposure / more gain
             pose, frame, facing_away, circle_uv = None, None, False, None
             if bp is not None:
                 R_n, t_n = bp[0], bp[1]
                 pose = (R_n, t_n)
                 circle_uv = project_points(intr, circle_pts @ R_n.T + t_n)
                 f = pose_filter.update(calib.R @ R_n, calib.to_base(t_n))
-                frame = BoardFrame(f.R, f.t, calib.k)
-                if frame.normal @ (np.zeros(3) - frame.t) <= 0:
+                frame = BoardFrame(f.R, f.t, calib.k, tags_center(corners, bp[3]))
+                if frame.normal @ (np.zeros(3) - frame.anchor) <= 0:
                     facing_away, frame = True, None
                 else:
                     last_seen = now
@@ -1210,7 +1300,7 @@ def main():
             q = read_q(robot, names) + off
             perf.lap("arm_read")
             anchor = frame.point(target.x) if (frame is not None and target is not None) else (
-                frame.t if frame is not None else None)
+                frame.anchor if frame is not None else None)
             wall = tracker.update(depth_to_points(depth_m, depth_intr, stride=5) @ depth_R + depth_t,
                                   calib.to_cam_metric(anchor) if anchor is not None else None,
                                   arm_skeleton(chain, q)[0])
@@ -1219,6 +1309,17 @@ def main():
                 # The contact is planned on the depth wall; the tags place the target in it.
                 frame = snap_to_wall(frame, wall, calib.t)
                 disagree = disagree + 1 if frame is None else 0
+                if frame is None and now - t_disagree_log >= 1.0:
+                    # why: the (filtered) tags' plane vs the depth wall at the tags in view, as checked;
+                    # and this frame's tags alone (unfiltered): filter lag vs the tags themselves
+                    t_disagree_log = now
+                    raw = BoardFrame(calib.R @ bp[0], calib.to_base(bp[1]), calib.k, tag_frame.pivot)
+                    print(f"disagree: tags vs depth wall {wall.distance(tag_frame.anchor) * 1e3:+.1f} mm, "
+                          f"{_angle_deg(tag_frame.normal, wall.n):.1f} deg at the tags in view (limits "
+                          f"{WALL_AGREE_M * 1e3:g} mm, {WALL_AGREE_DEG:g} deg); this frame's tags alone "
+                          f"{wall.distance(raw.anchor) * 1e3:+.1f} mm, {_angle_deg(raw.normal, wall.n):.1f} deg; "
+                          f"tags {bp[3]}, reproj {bp[2]:.2f} px, arm {seq.state}"
+                          + (", pose filter holding a jump" if pose_filter._jumps else ""), flush=True)
                 if disagree >= WALL_DISAGREE_FRAMES:
                     print(f"the depth wall disagrees with the board for {disagree} frames -- re-acquiring it")
                     tracker.reset()
@@ -1271,7 +1372,7 @@ def main():
                       wall=None if trusted_wall is None else [trusted_wall.n.tolist(), trusted_wall.p0.tolist()])
 
             draw_overlay(color, intr, calib, chain, q, dets, corners, pose, board, circle_uv, target, seq, wall,
-                         frame, tag_frame, facing_away, fps, local=link is None)
+                         frame, tag_frame, facing_away, fps, local=link is None, windows=tag_windows.windows)
             if link is not None and (cmds or now - t_status >= 0.5):
                 t_status = now
                 link.send_status(dict(
@@ -1358,11 +1459,13 @@ def _self_test():
     chain, off, lo, hi = calib.chain()
     q_home = np.clip(np.radians([-1.8, 1.8, 90.7, -93.8, -84.0, 4.2]) + off, chain.lower, chain.upper)
     pts = json.load(open(os.path.join(os.path.dirname(CALIB_PATH), "tag_calibration_points.json")))["points"]
-    cap = pts[29]   # a board pose the arm reached during the calibration
+    cap = pts[29]   # a board pose the arm reached during the calibration, touching circle_xyz_m
     R0 = calib.R @ np.array(cap["R_cam_board"])
-    t0 = calib.to_base(np.array(cap["t_cam_board"]))
-    board = json.load(open(TARGET_BOARD_PATH))   # its ref tag where the calibration board's was
-    circ = {(c["i"], c["j"]): np.array(c["xyz_m"]) for c in board["circles"]}
+    board = json.load(open(WALL_BOARD_PATH))
+    c1 = np.array(next(c["xyz_m"] for c in board["circles"] if c["name"] == "C1"))
+    # the wall in that pose with C1 on the touched circle (base = t0 + k R0 x); the other
+    # targets where the A4 board's (1,-2) and (1,-1) were, (far) out of reach
+    t0 = calib.to_base(np.array(cap["t_cam_board"])) + calib.k * (R0 @ (np.array(cap["circle_xyz_m"]) - c1))
     params = Params(home_after_s=1.0, retry_s=0.5)
     logs = []
     plans = []
@@ -1374,7 +1477,7 @@ def _self_test():
     def frame_now():
         if not state["visible"]:
             return None
-        return BoardFrame(state["R"], state["t"] + rng.normal(0, 0.0003, 3), calib.k)
+        return BoardFrame(state["R"], state["t"] + rng.normal(0, 0.0003, 3), calib.k, c1)   # C1's tags in view
 
     def wall_now():   # the depth wall: the board plane, 1 mm noise
         n = state["R"][:, 2]
@@ -1382,9 +1485,9 @@ def _self_test():
 
     q = q_home.copy()
     now, dt = 0.0, 1 / 30
-    t1 = Target(1, circ[(3, -1)], "(3,-1)")
-    t2 = Target(2, circ[(1, -2)], "(1,-2)")
-    far = Target(3, np.array([0.9, 0.0, 0.0]), "far")
+    t1 = Target(1, c1, "C1")
+    t2 = Target(2, c1 + [-0.1128, -0.0564, 0.0], "board (-113, -56) mm from C1")
+    far = Target(3, c1 + [0.7308, 0.0564, 0.0], "far")
     target = t1
     events, worst_body, contact_err = [], -1.0, []
     wall = wall_now()
@@ -1480,8 +1583,9 @@ def _self_test():
     ok = (ok and len(contact) >= params.max_tries + 3 and all(r["counts"]["fk"] > 0 for r in contact)
           and {"approach", "backout", "follow"} <= set(kinds))
     ok = _snap_self_test(calib, R0, t0) and ok
+    ok = _windows_self_test() and ok
     ok = _escape_self_test(chain, q_home) and ok
-    ok = _retarget_self_test(chain, q_home, R0, t0, calib.k, circ[(1, -1)]) and ok
+    ok = _retarget_self_test(chain, q_home, R0, t0, calib.k, c1 + [-0.1128, 0.0, 0.0]) and ok
     ok = _teleop_self_test(chain, off, lo, hi, q_home) and ok
     print("rod servo self-test:", "ok" if ok else "FAILED")
     return ok
@@ -1495,7 +1599,7 @@ def _snap_self_test(calib, R0, t0):
 
     cam = calib.t
     wall = Wall(R0[:, 2], t0)
-    x = np.array([0.12, 0.05, 0.0])                       # a board point off the origin tag
+    x = np.array([0.12, 0.05, 0.0])                       # a board point off the origin
     tilt = axis_angle_to_matrix(R0[:, 0], math.radians(4.0))
     seen = BoardFrame(tilt @ R0, t0 + 0.006 * (t0 - cam) / np.linalg.norm(t0 - cam), calib.k)
     snapped = snap_to_wall(seen, wall, cam)
@@ -1506,9 +1610,83 @@ def _snap_self_test(calib, R0, t0):
               and abs(wall.distance(snapped.point(x))) < 1e-9 and abs(wall.distance(snapped.t)) < 1e-9,
               snapped is not None and np.linalg.norm(snapped.point(x) - true_p) < 0.001,
               snap_to_wall(far, wall, cam) is None, snap_to_wall(off_m, wall, cam) is None]
-    print(f"snap to wall: {sum(checks)}/{len(checks)} checks; a point 13 cm off the tag, seen 4 deg tilted and "
+    # A large board (the 2 x 2 wall) seen 0.6 m from its origin: the tags in view place
+    # their own surroundings right but are tilted 2 deg. Snapped at them (the pivot) a target
+    # 4 cm away lands right; at the origin, the tilt puts the origin 2 cm off the wall: refused.
+    xp = np.array([0.6, 0.0, 0.0])
+    true = BoardFrame(R0, t0, calib.k)
+    R_tilt = axis_angle_to_matrix(R0[:, 1], math.radians(2.0)) @ R0
+    t_tilt = true.point(xp) - calib.k * (R_tilt @ xp)
+    xt = xp + np.array([0.03, -0.02, 0.0])
+    at_pivot = snap_to_wall(BoardFrame(R_tilt, t_tilt, calib.k, xp), wall, cam)
+    at_origin = snap_to_wall(BoardFrame(R_tilt, t_tilt, calib.k), wall, cam)
+    err_pivot = np.linalg.norm(at_pivot.point(xt) - true.point(xt)) if at_pivot else float("nan")
+    checks += [at_pivot is not None and err_pivot < 0.001 and abs(wall.distance(at_pivot.anchor)) < 1e-9,
+               at_origin is None]
+    print(f"snap to wall: {sum(checks)}/{len(checks)} checks; a point 13 cm off the origin, seen 4 deg tilted and "
           f"6 mm off: {np.linalg.norm(seen.point(x) - true_p) * 1e3:.1f} mm -> "
-          f"{np.linalg.norm(snapped.point(x) - true_p) * 1e3 if snapped else float('nan'):.1f} mm")
+          f"{np.linalg.norm(snapped.point(x) - true_p) * 1e3 if snapped else float('nan'):.1f} mm; "
+          f"wall seen 0.6 m from its origin, 2 deg tilt: target {err_pivot * 1e3:.2f} mm off snapped at the tags, "
+          f"origin {abs(wall.distance(t_tilt)) * 1e3:.0f} mm off the wall ({'refused' if at_origin is None else 'USED'})")
+    return all(checks)
+
+
+def _windows_self_test():
+    """TagWindows on synthetic views of the 2 x 2 wall (calibration/wall_board.json): a
+    camera 0.3-0.5 m away sweeps across it (up to ~1 cm a frame, turning a little) while a
+    target is set on C1, then C4. Each frame only windows around the tags predicted nearest
+    the target are searched; the whole frame only when the board was lost. Checks that the
+    board is found in nearly every frame, that the target is placed to within a few mm,
+    and that the windows cover a small part of the image."""
+    import pyrealsense2 as rs
+
+    from so101.apriltag_grid import AprilTagDetector, camera_matrix
+    from so101.board import board_pose, tag_corners
+
+    board = json.load(open(WALL_BOARD_PATH))
+    corners = tag_corners(board)
+    intr = rs.intrinsics()
+    intr.width, intr.height, intr.fx, intr.fy, intr.ppx, intr.ppy = 1280, 720, 920.0, 920.0, 640.0, 360.0
+    intr.model, intr.coeffs = rs.distortion.none, [0.0] * 5
+    K = camera_matrix(intr)
+    # the wall as an image, 4 px/mm (tags only), and texture px -> board m
+    S, half = 4000.0, np.array(board["sheets"]["TL"]["page_mm"]) / 1000   # one page each way from the seams
+    tex = np.full((round(2 * half[1] * S), round(2 * half[0] * S)), 255, np.uint8)
+    dic = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
+    side = round(board["tag_size_m"] * S)
+    for t in board["tags"]:
+        u0, v0 = round((t["xyz_m"][0] + half[0]) * S - side / 2), round((half[1] - t["xyz_m"][1]) * S - side / 2)
+        tex[v0:v0 + side, u0:u0 + side] = cv2.aruco.generateImageMarker(dic, t["id"], side, borderBits=1)
+    A = np.array([[1 / S, 0, -half[0]], [0, -1 / S, half[1]], [0, 0, 1]])
+    circles = {c["name"]: np.array(c["xyz_m"]) for c in board["circles"]}
+    rng = np.random.default_rng(1)
+    detector, windows = AprilTagDetector(board["tag_size_m"]), TagWindows(corners)
+    n, seen, errs, found, area, full = 150, 0, [], [], [], 0
+    for k in range(n):
+        s = k / (n - 1)
+        look = circles["C1"] + s * (circles["C4"] - circles["C1"]) + [0.12 * math.sin(6 * s), 0.05 * math.sin(9 * s), 0]
+        z = 0.4 + 0.1 * math.sin(5 * s)
+        R = np.diag([1.0, -1.0, -1.0]) @ cv2.Rodrigues(np.radians([8 * math.sin(4 * s), 8 * math.cos(3 * s), 5 * s]))[0]
+        t = np.array([0.0, 0.0, z]) - R @ look            # board -> camera, the camera's axis through `look`
+        H = K @ np.column_stack([R[:, 0], R[:, 1], t]) @ A
+        img = cv2.warpPerspective(tex, H, (1280, 720), flags=cv2.INTER_LINEAR, borderValue=120)
+        img = np.clip(cv2.GaussianBlur(img, (0, 0), 0.8) + rng.normal(0, 3, img.shape), 0, 255).astype(np.uint8)
+        focus = circles["C1"] if s < 0.5 else circles["C4"]
+        full += windows.pose is None
+        dets = windows.detect(detector, cv2.cvtColor(img, cv2.COLOR_GRAY2BGR), intr, focus)
+        bp = board_pose(dets, corners, intr, K)
+        windows.update(dets, bp)
+        area.append(windows.searched)
+        if bp is not None:
+            seen += 1
+            found.append(len(bp[3]))
+            errs.append(np.linalg.norm((bp[0] @ focus + bp[1]) - (R @ focus + t)))
+    e = np.array(errs) if errs else np.array([np.inf])
+    checks = [seen >= 0.97 * n, np.median(e) < 0.002, np.percentile(e, 95) < 0.006, np.median(found) >= 2,
+              np.mean(area) < 0.3, full <= 3]
+    print(f"tag windows: {sum(checks)}/{len(checks)} checks; board in {seen}/{n} frames, {np.median(found):.0f} tags "
+          f"(median), target error median {np.median(e) * 1e3:.2f} mm, 95% {np.percentile(e, 95) * 1e3:.2f} mm; "
+          f"searched {np.mean(area) * 100:.0f}% of the image on average, whole frame {full}x")
     return all(checks)
 
 
@@ -1554,7 +1732,7 @@ def _retarget_self_test(chain, q_home, R0, t0, k, x):
         seq = RodSequencer(chain, params, q_home, planner=_SlowPlanner(45), log=logs.append)
         if not retarget:
             seq._retarget = lambda point, n: None
-        target, q, t_reach, wall = Target(1, x, "(1,-1)"), q_home.copy(), None, None
+        target, q, t_reach, wall = Target(1, x, "target"), q_home.copy(), None, None
         for tick in range(30 * 40):
             now = tick / 30
             fr = board(now)
