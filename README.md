@@ -372,8 +372,8 @@ and the arm's code refuses both. The arm's D435 is pinned by serial in
 `so101/camera_config.py` (`ARM_CAMERA_SERIAL` overrides it) and must run on
 USB 3: plug it straight into a Jetson port with a USB 3 cable (check:
 `tools.realsense_viewer --no-gui` says PASS; on USB 2 the camera fails with
-"Couldn't resolve requests"). Its color exposure is fixed and short against the
-drone's motion blur (0.5 ms, gain 128); tune it on site with
+"Couldn't resolve requests"). Its color exposure is the camera's auto exposure by
+default; a fixed short one fights the drone's motion blur (e.g. 0.5 ms, gain 128); tune it on site with
 `tools.realsense_viewer --exposure ... --gain ...` and pass the values as
 `ARM_COLOR_EXPOSURE` / `ARM_COLOR_GAIN` (0.1 ms units; `auto` for auto exposure).
 

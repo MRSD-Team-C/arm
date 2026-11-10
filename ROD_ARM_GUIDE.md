@@ -18,7 +18,7 @@ conda activate lerobot     # every command below
 | Home pose | Torque off, pose the arm by hand clear of everything, wrist_roll near -90 deg: `python -m real.save_home_pose`. Redo after remounting the arm. |
 | Target wall | `calibration/wall_board.pdf` (`python -m tools.make_tag_board --wall`): 4 Tabloid pages (US 11 x 17 in, landscape), glued TL TR / BL BR (863.6 x 558.8 mm; each page shows its name and which side is up). Each sheet: four 50 mm tags (ids 10-25) at its quarter points, a 215.9 x 139.7 mm grid that runs on across the seams, and one 140 mm circle (C1-C4) between them, filled light blue to be seen from afar (light gray in black and white), with a white 10 mm face ring at its center. Larger than the camera's view, so tags stay in it while the drone moves. The visual servo (`rod_servo`, `measure_wall_distance`) works on this wall only. Print on Tabloid at 100 % ("actual size", no fit-to-page); check on each sheet the 100 mm bar, the 50 mm tags and the tag's black edge 82.95 mm from the left/right paper edge, 44.85 mm from the top/bottom (`python -m tools.check_tag_board_print` reads the tag size from the camera). If they differ, `python -m tools.make_tag_board --wall --measured-tag-mm <tag> --measured-bar-mm <bar>` (rewrites only `wall_board.json`; each sheet scaled about its center). **Gluing**: align the printed marks, not the paper edges (a printer may shift its content by a millimeter or two): the four quarter rings at the seam cross make two whole rings, and at each seam's outer end the two half circles make one circle with a straight line through it. Let the paper overlap or gap where the marks ask for it. Flat on a flat wall. No recalibration: k is the camera's. |
 | Calibration board | `calibration/target_board.pdf` (`python -m tools.make_tag_board --target`): the A4 board for calibration only -- `collect_tag_calibration` and its check `hover_test` use it: two 40 mm tags 130 mm apart on the top row; below them 2 rows of 5 circles (i = -1..3, j = -1, -2), 60 mm grid, 40 mm across with the 10 mm face ring. Glue it flat to something rigid (glass, acrylic, aluminium). The current print is at 0.94: 37.6 mm tags (`--target --measured-tag-mm 37.6 --measured-bar-mm 94`). |
-| Camera | D435 on a USB 3 port (USB 2 can't run the color + depth modes). `rod_servo` fixes the color exposure, short against motion blur: 0.5 ms (`5`), gain 128 by default (`so101/camera_config.py`; units 0.1 ms, checked: 500 drops the camera to 20 fps). In good indoor light 5 ms (`50`) gave a mean gray of 94 at 30 fps (auto exposure: 113); 0.5 ms is ten times darker before the gain. Tune it where you fly: `python -m tools.realsense_viewer --width 1280 --height 720 --exposure 50 --gain 128` (sharp tags while moving, mean gray above ~40), then set `ARM_COLOR_EXPOSURE` / `ARM_COLOR_GAIN` (passed through by `compose.yaml`; `auto` for auto exposure). The calibration scripts keep the camera's auto exposure. Geometry is unchanged: no recalibration. |
+| Camera | D435 on a USB 3 port (USB 2 can't run the color + depth modes). `rod_servo` uses the camera's auto exposure by default (`so101/camera_config.py`); a fixed short one fights motion blur, e.g. 0.5 ms (`ARM_COLOR_EXPOSURE=5`) with gain 128 -- too dark in places (mean gray 37-40) on 2026-11-10 ( units 0.1 ms, checked: 500 drops the camera to 20 fps). In good indoor light 5 ms (`50`) gave a mean gray of 94 at 30 fps (auto exposure: 113); 0.5 ms is ten times darker before the gain. Tune it where you fly: `python -m tools.realsense_viewer --width 1280 --height 720 --exposure 50 --gain 128` (sharp tags while moving, mean gray above ~40), then set `ARM_COLOR_EXPOSURE` / `ARM_COLOR_GAIN` (passed through by `compose.yaml`; `auto` for auto exposure). The calibration scripts keep the camera's auto exposure. Geometry is unchanged: no recalibration. |
 
 ## 2. Calibration (camera -> base, joint zero offsets)
 
@@ -84,14 +84,20 @@ Window controls: click a circle or board point = target; `0` / `r` release;
 
 Useful options (defaults): `--contact-offset 0.008` (rod face to board at
 contact, m), `--standoff 0.05`, `--clearance 0.03` (arm body to wall),
-`--max-angle-deg 5`, `--home-after-s 3`.
+`--max-angle-deg 8`, `--follow-m 0.005`, `--jump-m 0.05`, `--home-after-s 3`.
 
 **What it does**: plans a wall-safe path to 5 cm out along the board normal,
 goes straight in to the contact offset, follows the board while it moves,
 backs out on a jump. A target moving on the way there is re-aimed without
-stopping (local IK, ~5 ms, at most every 0.2 s); the arm only stops to replan
-(the terminal's "target moved -- replanning", 1-3 s) when that fails and the
-target moved more than `--replan-m` / `--replan-deg` (2 cm / 5 deg). Board out of view: holds, then backs out and steps home
+stopping (local IK, ~5 ms, at most every 0.2 s); where that fails and the target
+moved more than `--replan-m` / `--replan-deg` (2 cm / 5 deg) it is replanned on
+the move ("target moved -- replanning on the move"): the arm goes on meanwhile,
+and the new plan is joined from wherever it is by then ("joined on the move"). It
+stops to replan only when the wall comes into the rest of its path. A new target
+drops the plan for the old one at once (not computed any further), and a point out
+of the arm's reach is turned down before any IK ("pre-check"). Speeds are by the
+clock, not a step a frame: `--speed-deg-s 40` along transits and home,
+`--line-speed-deg-s 20` on the straight lines into and at the wall. Board out of view: holds, then backs out and steps home
 after 3 s. The target and the contact distance are taken on the depth wall;
 the tags only place the point within it.
 

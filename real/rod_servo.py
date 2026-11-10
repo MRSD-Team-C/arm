@@ -135,11 +135,13 @@ CLICK_PX = 40
 ESCAPE_M = 0.06            # back-off distance when the wall comes into the arm's clearance
 ESCAPE_MAX_TURN_DEG = 10.0  # a back-off that turns the rod more is not taken: home instead
 SETTLED_AFTER_S = 0.7      # at contact: log where the arm's readings put the rod's face this long after
+MAX_TICK_S = 0.1           # _advance: at most this much motion in one tick, however late it is
 FOLLOW_PERIOD_S = 0.2      # at contact: re-aim at a moving target at most this often (the arm moves 0.5 deg a tick)
 FOLLOW_IK_ITERS = 30       # a follow is one IK solve from the command...
 FOLLOW_MAX_JOINT_DEG = 15.0  # ...moving no joint more than this, else a Cartesian line (plan_line)
 RETARGET_MAX_JOINT_DEG = 30.0  # transit: a re-aimed contact / pre-contact pose this close to the planned one
 ALERT_S = 10.0             # how long the ground station shows "can't plan to ..." after a target is given up
+DISAGREE_S = 3.0           # how long the ground station shows the last "disagree:" line
 STARTUP_BEAT_S = 90.0      # real.arm_guard: startup (home, camera, planner) may take this long without a heartbeat
 SHUTDOWN_BEAT_S = 90.0     # and the way home at the end (30 s of back-out at most, then the steps home)
 CONTACT_VIOLATION_M = 0.002  # at contact: back out when the wall comes this far into the clearance
@@ -176,18 +178,20 @@ class Params:
     standoff_m: float = 0.05
     clearance_m: float = 0.03
     tip_clearance_m: float = 0.001
-    max_angle_deg: float = 5.0
+    max_angle_deg: float = 8.0
     replan_m: float = 0.02
     replan_deg: float = 5.0
-    follow_m: float = 0.002
+    follow_m: float = 0.005
     follow_deg: float = 1.0
-    jump_m: float = 0.03
+    jump_m: float = 0.05
     jump_deg: float = 10.0
     retry_s: float = 2.0
     max_tries: int = 3
     home_after_s: float = 3.0
-    step_rad: float = math.radians(1.0)
-    line_step_rad: float = math.radians(0.5)
+    step_rad: float = math.radians(1.0)        # path sample spacing: transits, home, escapes
+    line_step_rad: float = math.radians(0.5)   # ... straight lines: approach, contact, back-out
+    speed_rad_s: float = math.radians(40.0)    # joint speed along transits, home, escapes
+    line_speed_rad_s: float = math.radians(20.0)   # ... along straight lines (into / at the wall)
     max_lag_rad: float = math.radians(10.0)
 
 
@@ -298,8 +302,87 @@ class InlinePlanner:
         future.set_result(fn(*args))
         return future
 
+    def cancel(self):
+        pass
+
     def shutdown(self, **_):
         pass
+
+
+class PlanCancelled(Exception):
+    """A plan dropped while it was queued or running (WorkerPlanner.cancel)."""
+
+
+# In the planner process: the generation the main process wants (a shared Value, from
+# _planner_init), and the one of the job running now (None between jobs).
+_PLAN_GEN, _PLAN_RUNNING = None, None
+
+
+def _planner_init(gen):
+    global _PLAN_GEN
+    _PLAN_GEN = gen
+    signal.signal(signal.SIGUSR1, _planner_cancel_signal)
+
+
+def _planner_cancel_signal(signum, frame):
+    # Only inside a job that is no longer wanted: between jobs the worker is waiting on its
+    # queue, and an exception there would kill it. Raised here, it leaves the job (whatever
+    # it is computing) and the executor hands it to that job's future; the worker goes on.
+    if _PLAN_RUNNING is not None and _PLAN_GEN.value != _PLAN_RUNNING:
+        raise PlanCancelled()
+
+
+def _planner_job(gen, fn, *args):
+    global _PLAN_RUNNING
+    if _PLAN_GEN.value != gen:   # dropped while it waited in the queue: not even started
+        raise PlanCancelled()
+    _PLAN_RUNNING = gen
+    try:
+        return fn(*args)
+    finally:
+        _PLAN_RUNNING = None
+
+
+class WorkerPlanner:
+    """Plans in one worker process (the video keeps going meanwhile), one plan at a time and
+    only the latest: submit() and cancel() drop the plan before it at once -- a queued one
+    never starts, a running one is interrupted (SIGUSR1 to the worker) -- so a new target
+    never waits behind plans for old ones."""
+
+    def __init__(self, warm=True):
+        ctx = multiprocessing.get_context("spawn")
+        self.gen = ctx.Value("i", 0)
+        self.pool = ProcessPoolExecutor(max_workers=1, mp_context=ctx, initializer=_planner_init,
+                                        initargs=(self.gen,))
+        self.future = None
+        if warm:   # the imports now, so the first click doesn't also wait for them
+            self.pool.submit(math.sqrt, 0.0).result()
+
+    def submit(self, fn, *args):
+        self.cancel()
+        self.future = self.pool.submit(_planner_job, self.gen.value, fn, *args)
+        return self.future
+
+    def cancel(self):
+        """Drop the plan submitted last, if it is not done yet."""
+        with self.gen.get_lock():
+            self.gen.value += 1
+        if self.future is not None and not self.future.done() and not self.future.cancel():
+            for proc in list(self.pool._processes.values()):
+                try:
+                    os.kill(proc.pid, signal.SIGUSR1)
+                except OSError:
+                    pass
+        self.future = None
+
+    def kill(self):
+        """A hung worker: terminate it, so its plan fails (BrokenProcessPool) like any other."""
+        for proc in list(self.pool._processes.values()):
+            proc.terminate()
+        self.shutdown(wait=False, cancel_futures=True)
+
+    def shutdown(self, **kw):
+        self.pool.shutdown(**kw)
 
 
 class RodSequencer:
@@ -343,6 +426,9 @@ class RodSequencer:
         self._t_plan = None
         self._t_follow = -math.inf  # last follow plan (at most one per FOLLOW_PERIOD_S)
         self._settle_at = None      # when to log how the contact settled (_log_settled)
+        self._t_tick, self._dt = None, 0.0   # last tick, and the time since the one before (_advance)
+        self._replan_i = 1          # a replan on the move: the path index (self.i) it starts at
+        self._speed, self._step, self._due, self._corners = 0.0, 1.0, 0.0, set()
         self._warned = set()
 
     # --- helpers
@@ -354,6 +440,8 @@ class RodSequencer:
         """Teleop is driving the arm (to q_cmd, model angles): no target, plan or path.
         Handed back, the arm holds there, then goes home after --home-after-s -- as
         after a release -- or first backs away if the wall is in its clearance."""
+        if self.pending is not None:
+            self.planner.cancel()
         self.state, self.path, self.target, self.pending = "idle", None, None, None
         self.point = self.n = None
         self.cmd = np.array(q_cmd, dtype=float)
@@ -387,12 +475,30 @@ class RodSequencer:
         return out
 
     def _start(self, state, waypoints, step):
-        self.state, self.path, self.i = state, densify(waypoints, step), 1
+        """Follow waypoints from here, sampled every `step` (rad): at speed_rad_s, or
+        line_speed_rad_s with line_step_rad (the straight lines into and at the wall)."""
+        path, corners = [np.asarray(waypoints[0], dtype=float)], set()
+        for a, b in zip(waypoints[:-1], waypoints[1:]):
+            path += densify([a, b], step)[1:]
+            corners.add(len(path))   # 1-based index (self.i) of each waypoint
+        self.state, self.path, self.i, self._corners = state, path, 1, corners
+        self._speed = self.p.line_speed_rad_s if step == self.p.line_step_rad else self.p.speed_rad_s
+        self._step, self._due = step, 0.0
 
     def _advance(self, q):
-        """Next command along the path (all joints together), waiting while the arm lags."""
+        """Next command along the path (all joints together) at the path's speed, by the time
+        since the last tick -- not a sample a tick, so a slow loop doesn't slow the arm; waiting
+        while the arm lags. A tick never skips a waypoint (a corner of the path): the command
+        stays on the polyline that was checked against the wall."""
         if self.i < len(self.path) and np.max(np.abs(q - self.path[self.i - 1])) <= self.p.max_lag_rad:
-            self.i += 1
+            self._due += self._speed * self._dt / self._step   # samples due by now
+            k = int(self._due + 1e-9)   # 0.9999... is a whole sample
+            self._due -= k
+            end = min(self.i + k, len(self.path))
+            end = min([c for c in self._corners if self.i < c <= end], default=end)
+            self.i = end
+        else:
+            self._due = 0.0   # lagging: no catching up afterwards
         self.cmd = self.path[min(self.i, len(self.path)) - 1]
         return self.cmd
 
@@ -423,44 +529,85 @@ class RodSequencer:
         moved = np.linalg.norm(frame.point(target.x) - point) > self.p.replan_m
         return moved or (timed and now - t >= self.p.retry_s)
 
-    def _request(self, now, q, target, frame):
+    def _request(self, now, q, target, frame, moving=False):
+        """Ask the planner for a contact plan to target. The arm holds ("planning") until it
+        comes -- or, moving, the transit goes on meanwhile (a replan on the move: the plan is
+        made from the command now, and _splice joins it from wherever the arm is by then)."""
         point, n = frame.point(target.x), frame.normal
-        future = self.planner.submit(plan_job, self.model, q, point, n, self.p, self.count_work)
-        self.pending, self._t_plan = (future, target, point, n, self.model, q.copy()), now
+        start = self.cmd.copy() if moving else q.copy()
+        future = self.planner.submit(plan_job, self.model, start, point, n, self.p, self.count_work)
+        self.pending, self._t_plan = (future, target, point, n, self.model, start), now
+        if moving:
+            self._replan_i = self.i   # where on the path the plan starts
+            return None
         self.state, self.path, self.target = "planning", None, target
         return self._poll(now, q)
 
+    def _drop_plan(self):
+        """A plan asked for and not needed any more: not computed any further."""
+        if self.pending is not None:
+            self.planner.cancel()
+            self.pending = None
+
     def _poll(self, now, q):
-        future, target, point, n, model, q_start = self.pending
-        if not future.done():
+        if not self.pending[0].done():
             return self.cmd
+        return self._take_plan(now, q)
+
+    def _splice(self, transit):
+        """From the command onto a plan made from where the arm was when it was asked for
+        (transit[0]) -- the arm went on along its path meanwhile: straight onto the latest of
+        the plan's waypoints the wall allows, else back the way it came, then the plan.
+        Checked on the current wall; None if neither is clear."""
+        for k in range(len(transit) - 1, 0, -1):
+            way = [self.cmd] + [np.asarray(w, dtype=float) for w in transit[k:]]
+            if self.model.check_path(way):
+                return way
+        way = [self.cmd] + self.path[self._replan_i - 1:self.i - 1][::-1] + [np.asarray(w, dtype=float)
+                                                                            for w in transit]
+        return way if self.model.check_path(way) else None
+
+    def _take_plan(self, now, q, moving=False):
+        """The finished plan: start its transit (moving: joined from where the arm is now), or
+        hold after a failure."""
+        future, target, point, n, model, q_start = self.pending
         self.plan_s.append(now - self._t_plan)
-        self.pending, self.state, self.target = None, "idle", None
+        self.pending = None
+        if not moving:
+            self.state, self.target = "idle", None
         try:
             plan, why, stats = future.result()
         except Exception as e:   # the planner process died: like a failed plan
             plan, why, stats = None, f"planner error: {e!r}", {}
-        if plan is not None and self.model is not model and (
-                self.model is None or not self.model.check_path([q] + plan["transit"])):
-            plan, why = None, "the wall moved while planning"
+        way = None
+        if plan is not None and moving:
+            way = self._splice(plan["transit"]) if self.model is not None else None
+            if way is None:
+                plan, why = None, "the wall moved while planning (no clear way onto the new plan)"
+        elif plan is not None:
+            if self.model is not model and (self.model is None or not self.model.check_path([q] + plan["transit"])):
+                plan, why = None, "the wall moved while planning"
+            way = plan["transit"] if plan is not None else None
         if self.plan_log is not None:
             # With the inputs, so tools/bench_plan.py can replay it.
             self.plan_log(dict(kind="contact", ok=plan is not None,
                                result=plan["kind"] if plan is not None else why, target=target.label,
-                               n=target.n, latency_s=now - self._t_plan, **stats,
+                               n=target.n, latency_s=now - self._t_plan, moving=moving, **stats,
                                angle_deg=plan["angle_deg"] if plan is not None else None,
                                q_start=q_start.tolist(), point=point.tolist(), normal=n.tolist(),
                                wall_n=model.wall.n.tolist(), wall_p0=model.wall.p0.tolist()))
         if plan is None:
             self._fail(now, target, why, point)
+            if moving:   # the transit was aimed at where the target was: hold here
+                self.state, self.path, self.target = "idle", None, None
             return self.cmd
         self.failure = None
         self.target, self.point, self.n, self.angle_deg = target, point, n, plan["angle_deg"]
         self.q_contact, self.q_pre = plan["q_contact"], plan["q_pre"]
-        self._start("transit", plan["transit"], self.p.step_rad)
+        self._start("transit", way, self.p.step_rad)
         self.at_home, self.last_active = False, now
         self.log(f"#{target.n} {target.label}: {plan['kind']} transit, rod {plan['angle_deg']:.1f} deg off "
-                 f"the normal, standoff {plan['standoff_m'] * 100:.1f} cm")
+                 f"the normal, standoff {plan['standoff_m'] * 100:.1f} cm" + (", joined on the move" if moving else ""))
         return self._advance(q)
 
     def _plan_home(self, q):
@@ -555,7 +702,9 @@ class RodSequencer:
         if self.state == "idle":
             text = "home" if self.at_home else "hold"
         elif self.target is not None and self.state != "home":
-            text = f"{self.state} #{self.target.n}" + (" (at contact)" if self.state == "contact" and self.reached else "")
+            text = f"{self.state} #{self.target.n}" + (" (at contact)" if self.state == "contact" and self.reached else
+                                                       " (replanning)" if self.state == "transit" and self.pending
+                                                       else "")
         else:
             text = self.state
         if self.failure is not None:
@@ -568,6 +717,9 @@ class RodSequencer:
         q = np.asarray(q, dtype=float)
         if self.cmd is None:
             self.cmd, self.last_active = q.copy(), now
+        # the time since the last tick, for _advance; at most MAX_TICK_S of motion in one tick
+        self._dt = 0.0 if self._t_tick is None else min(max(now - self._t_tick, 0.0), MAX_TICK_S)
+        self._t_tick = now
         wall_changed = self._set_wall(wall)
         seen = frame is not None
         if seen:
@@ -585,6 +737,7 @@ class RodSequencer:
 
         if st == "planning":
             if self.go_home or target is not self.pending[1] or self.model is None:
+                self.planner.cancel()   # not computed any further
                 self.pending, self.state, self.target = None, "idle", None   # the result is dropped
                 st = "idle"
             else:
@@ -592,15 +745,19 @@ class RodSequencer:
 
         if st == "transit":
             if self.go_home or target is not self.target:
+                self._drop_plan()
                 self.state, self.path, self.target = "idle", None, None
                 st = "idle"    # home, or plan to the new target from here
             elif not seen or self.model is None:
                 if lost_long:
+                    self._drop_plan()
                     self.log(f"#{self.target.n}: board lost -- going home, target kept")
                     self.state, self.path, self.target, self.go_home = "idle", None, None, True
                     st = "idle"
                 else:
-                    return self.cmd   # hold until it is back
+                    return self.cmd   # hold until it is back (a replan going on is kept)
+            elif self.pending is not None and self.pending[0].done():   # the replan on the move is back
+                return self._take_plan(now, q, moving=True)
             else:
                 point, n = frame.point(target.x), frame.normal
                 unsafe = wall_changed and not self.model.check_path([q] + self.path[self.i:])
@@ -608,17 +765,22 @@ class RodSequencer:
                 if unsafe or ((dp > self.p.follow_m or dn > self.p.follow_deg)
                               and now - self._t_follow >= FOLLOW_PERIOD_S):
                     # Re-aim on the move, as at contact: local IK from the planned poses, the
-                    # rest of the way straight in joint space. Only where that fails, and the
-                    # target moved far enough to matter, stop and plan afresh in the worker.
+                    # rest of the way straight in joint space. Where that fails and the target
+                    # moved far enough to matter, a fresh plan in the worker -- on the move: the
+                    # arm goes on meanwhile. It stops only where the rest of its path is no
+                    # longer clear of the wall.
                     self._t_follow = now
                     path = self._inline("retarget", self._retarget, point, n)
                     if path is not None:
+                        self._drop_plan()   # re-aimed after all: the replan is not needed
                         self.point, self.n = point, n
                         self._start("transit", path, self.p.step_rad)
-                    elif unsafe or dp > self.p.replan_m or dn > self.p.replan_deg:
-                        self.log(f"#{target.n}: " + ("wall moved into the path" if unsafe else "target moved")
-                                 + " -- replanning")
+                    elif unsafe:
+                        self.log(f"#{target.n}: wall moved into the path -- stopping to replan")
                         return self._request(now, q, target, frame)
+                    elif self.pending is None and (dp > self.p.replan_m or dn > self.p.replan_deg):
+                        self.log(f"#{target.n}: target moved -- replanning on the move")
+                        self._request(now, q, target, frame, moving=True)
                 cmd = self._advance(q)
                 self.last_active = now
                 if self._done:
@@ -626,9 +788,12 @@ class RodSequencer:
                     line = self._inline("approach", plan_line, self.chain, self.model, self.path[-1],
                                         point + self.p.contact_offset_m * n, -n)
                     if line is None:
+                        if self.pending is not None:
+                            return cmd   # at the old pre-contact pose: wait there for the replan
                         self._fail(now, target, "no straight approach from here", point)
                         self.state, self.path, self.target = "idle", None, None
                         return cmd
+                    self._drop_plan()   # in from here after all
                     self.point, self.n, self.angle_deg, self.reached = point, n, line["angle_deg"], False
                     self._start("contact", line["waypoints"], self.p.line_step_rad)
                 return cmd
@@ -965,7 +1130,7 @@ def main():
                    help="rod face to surface at contact (m); the calibration's error along the normal "
                         "is 3.6 mm rms, max 11")
     g.add_argument("--standoff", type=float, default=0.05, help="pre-contact distance out along the normal (m)")
-    g.add_argument("--max-angle-deg", type=float, default=5.0, help="max rod axis off the normal at contact")
+    g.add_argument("--max-angle-deg", type=float, default=8.0, help="max rod axis off the normal at contact")
     g.add_argument("--clearance", type=float, default=0.03, help="arm body to the wall (m)")
     g.add_argument("--tip-clearance", type=float, default=0.001,
                    help="rod face to the depth wall (m); below --contact-offset to allow for depth noise")
@@ -973,9 +1138,9 @@ def main():
                    help="transit: stop and replan when the target moved more and re-aiming it failed (below "
                         "this the arm keeps on, and the final straight approach goes to the latest point)")
     g.add_argument("--replan-deg", type=float, default=5.0)
-    g.add_argument("--follow-m", type=float, default=0.002, help="at contact: follow moves larger than this")
+    g.add_argument("--follow-m", type=float, default=0.005, help="at contact: follow moves larger than this")
     g.add_argument("--follow-deg", type=float, default=1.0)
-    g.add_argument("--jump-m", type=float, default=0.03, help="at contact: back out and replan on a bigger jump")
+    g.add_argument("--jump-m", type=float, default=0.05, help="at contact: back out and replan on a bigger jump")
     g.add_argument("--jump-deg", type=float, default=10.0)
     g.add_argument("--retry-s", type=float, default=2.0, help="retry an unreachable target this often")
     g.add_argument("--plan-timeout-s", type=float, default=30.0,
@@ -985,8 +1150,15 @@ def main():
                         "plans before it is reached")
     g.add_argument("--home-after-s", type=float, default=3.0, help="go home after this long with nothing to do")
     g = p.add_argument_group("motion")
-    g.add_argument("--max-step-deg", type=float, default=1.0, help="per-tick joint change along a transit")
-    g.add_argument("--approach-step-deg", type=float, default=0.5, help="per-tick joint change on straight lines")
+    g.add_argument("--max-step-deg", type=float, default=1.0,
+                   help="path sample spacing along a transit, home (deg); also the startup / shutdown step home "
+                        "every 50 ms")
+    g.add_argument("--approach-step-deg", type=float, default=0.5,
+                   help="path sample spacing on the straight lines into and at the wall (deg)")
+    g.add_argument("--speed-deg-s", type=float, default=40.0,
+                   help="joint speed along a transit, home (deg/s; by the clock, not a step a frame)")
+    g.add_argument("--line-speed-deg-s", type=float, default=20.0,
+                   help="joint speed on the straight lines into and at the wall (deg/s)")
     g.add_argument("--max-lag-deg", type=float, default=10.0, help="pause while a joint lags its command more")
     g = p.add_argument_group("teleop (ground station TELEOP, leader arm)")
     g.add_argument("--teleop-step-deg", type=float, default=4.0,
@@ -1081,7 +1253,8 @@ def main():
 
     # Torque released on disconnect only once the arm is home (set at the end): after an
     # error on the way it holds, for real.arm_guard to bring it home.
-    robot = make_robot(args.port, max(args.max_step_deg, args.approach_step_deg, args.teleop_step_deg)
+    robot = make_robot(args.port, max(args.max_step_deg, args.approach_step_deg, args.teleop_step_deg,
+                                      (args.speed_deg_s + args.line_speed_deg_s) * MAX_TICK_S)
                        + args.max_lag_deg,
                        release_on_exit=False)
     robot.bus.connect()
@@ -1116,17 +1289,13 @@ def main():
                     follow_deg=args.follow_deg, jump_m=args.jump_m, jump_deg=args.jump_deg,
                     retry_s=args.retry_s, max_tries=args.max_tries, home_after_s=args.home_after_s,
                     step_rad=math.radians(args.max_step_deg), line_step_rad=math.radians(args.approach_step_deg),
+                    speed_rad_s=math.radians(args.speed_deg_s), line_speed_rad_s=math.radians(args.line_speed_deg_s),
                     max_lag_rad=math.radians(args.max_lag_deg))
     # Contact planning takes ~0.3-1 s here and several on the Jetson: in a worker
     # process the video keeps going. Spawned (the camera and link threads run) and
-    # warmed up now, so the first click doesn't also wait for the imports.
-    def start_planner(warm=True):
-        pool = ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn"))
-        if warm:
-            pool.submit(math.sqrt, 0.0).result()
-        return pool
-
-    planner = start_planner()
+    # warmed up now, so the first click doesn't also wait for the imports. A new
+    # target drops the plan for the old one (WorkerPlanner).
+    planner = WorkerPlanner()
     plan_log = None
     if args.plan_log:
         # The whole calibration, so a replay plans on this chain after a recalibration too.
@@ -1163,6 +1332,7 @@ def main():
     target, next_n, last_seen = None, 1, None
     disagree = 0   # frames in a row the board's tags and the depth wall disagree
     t_disagree_log = 0.0
+    disagree_note = None   # (text, time): the last disagree line, for the ground station
     trusted_wall = None   # the depth wall the last time the board agreed with it: what the arm plans against
     alert = None   # (text, time): the last target given up on, for the ground station
     fps, t_prev, t_status = 0.0, time.time(), 0.0
@@ -1314,14 +1484,18 @@ def main():
                     # and this frame's tags alone (unfiltered): filter lag vs the tags themselves
                     t_disagree_log = now
                     raw = BoardFrame(calib.R @ bp[0], calib.to_base(bp[1]), calib.k, tag_frame.pivot)
-                    print(f"disagree: tags vs depth wall {wall.distance(tag_frame.anchor) * 1e3:+.1f} mm, "
-                          f"{_angle_deg(tag_frame.normal, wall.n):.1f} deg at the tags in view (limits "
-                          f"{WALL_AGREE_M * 1e3:g} mm, {WALL_AGREE_DEG:g} deg); this frame's tags alone "
-                          f"{wall.distance(raw.anchor) * 1e3:+.1f} mm, {_angle_deg(raw.normal, wall.n):.1f} deg; "
-                          f"tags {bp[3]}, reproj {bp[2]:.2f} px, arm {seq.state}"
-                          + (", pose filter holding a jump" if pose_filter._jumps else ""), flush=True)
+                    note = (f"tags vs depth wall {wall.distance(tag_frame.anchor) * 1e3:+.1f} mm, "
+                            f"{_angle_deg(tag_frame.normal, wall.n):.1f} deg at the tags in view (limits "
+                            f"{WALL_AGREE_M * 1e3:g} mm, {WALL_AGREE_DEG:g} deg); this frame's tags alone "
+                            f"{wall.distance(raw.anchor) * 1e3:+.1f} mm, {_angle_deg(raw.normal, wall.n):.1f} deg; "
+                            f"tags {bp[3]}, reproj {bp[2]:.2f} px, arm {seq.state}"
+                            + (", pose filter holding a jump" if pose_filter._jumps else ""))
+                    print("disagree: " + note, flush=True)
+                    disagree_note = (note, now)
                 if disagree >= WALL_DISAGREE_FRAMES:
                     print(f"the depth wall disagrees with the board for {disagree} frames -- re-acquiring it")
+                    disagree_note = (f"{disagree} frames in a row: the wall is dropped and re-acquired. Last: "
+                                     + (disagree_note[0] if disagree_note is not None else "?"), now)
                     tracker.reset()
                     disagree, trusted_wall = 0, None
             # The arm plans against the wall as the board last confirmed it: with the board out
@@ -1350,13 +1524,11 @@ def main():
                          f"gave up after {args.max_tries} tries, pick another point", now)
                 print(f"target released, can't plan to {alert[0]}")
                 target = None   # the arm holds, then goes home after --home-after-s
-            if seq.state == "planning" and now - seq._t_plan > args.plan_timeout_s:
+            if seq.pending is not None and now - seq._t_plan > args.plan_timeout_s:
                 # A hung plan: kill the worker, so the plan fails (BrokenProcessPool) like any other.
                 print(f"planner: no result in {args.plan_timeout_s:.0f} s -- restarting it")
-                for proc in list(planner._processes.values()):
-                    proc.terminate()
-                planner.shutdown(wait=False, cancel_futures=True)
-                planner = seq.planner = start_planner(warm=False)
+                planner.kill()
+                planner = seq.planner = WorkerPlanner(warm=False)
             perf.lap("seq")
             q_send = np.clip(q_cmd, send_lo, send_hi)
             now_clamped = tuple(names[i] for i in np.flatnonzero(np.abs(q_send - q_cmd) > math.radians(0.5)))
@@ -1390,7 +1562,9 @@ def main():
                     mode=mode, teleop=(teleop.state if teleop_engaged else "backing out first")
                     if mode == "teleop" else None,
                     teleop_err=round(teleop.err) if mode == "teleop" and teleop_engaged else None,
-                    alert=alert[0] if alert is not None and now - alert[1] < ALERT_S else None))
+                    alert=alert[0] if alert is not None and now - alert[1] < ALERT_S else None,
+                    disagree=disagree_note[0] if disagree_note is not None and now - disagree_note[1] < DISAGREE_S
+                    else None))
             if streamer is not None:
                 streamer.publish(color)
             if raw_out is not None:
@@ -1470,7 +1644,8 @@ def _self_test():
     # the wall in that pose with C1 on the touched circle (base = t0 + k R0 x); the other
     # targets where the A4 board's (1,-2) and (1,-1) were, (far) out of reach
     t0 = calib.to_base(np.array(cap["t_cam_board"])) + calib.k * (R0 @ (np.array(cap["circle_xyz_m"]) - c1))
-    params = Params(home_after_s=1.0, retry_s=0.5)
+    # jump_m: the script's jump (4 cm) must be one -- the mechanism is tested, not the default
+    params = Params(home_after_s=1.0, retry_s=0.5, jump_m=0.03)
     logs = []
     plans = []
     seq = RodSequencer(chain, params, q_home, log=lambda s: logs.append(f"{now:6.1f}  {s}"),
@@ -1584,7 +1759,11 @@ def _self_test():
         if ms:
             print(f"{kind}: {len(ms)} in the loop, mean {np.mean(ms):.1f} ms, max {max(ms):.1f} ms, "
                   f"{sum(ms):.0f} ms in all")
-    ok = (ok and len(contact) >= params.max_tries + 3 and all(r["counts"]["fk"] > 0 for r in contact)
+    # the far target is turned down by reach_check, before any IK (no FK at all); the rest are planned
+    pre = [r for r in contact if "pre-check" in str(r.get("result"))]
+    ok = (ok and len(contact) >= params.max_tries + 3 and len(pre) >= params.max_tries
+          and all(r["counts"]["fk"] > 0 for r in contact if r not in pre)
+          and all(r["plan_s"] < 0.05 for r in pre)
           and {"approach", "backout", "follow"} <= set(kinds))
     ok = _snap_self_test(calib, R0, t0) and ok
     ok = _windows_self_test() and ok
@@ -1712,14 +1891,18 @@ class _SlowPlanner:
                 return out
         return Done()
 
+    def cancel(self):
+        pass
+
     def shutdown(self, **_):
         pass
 
 
 def _retarget_self_test(chain, q_home, R0, t0, k, x):
     """A board shaking all the time (+-15 mm and +-10 mm at 0.5 and 0.8 Hz, +-2 deg) and plans
-    taking 1.5 s: re-aimed on the move the arm reaches the contact without stopping to
-    replan; replanning past 1 cm / 3 deg instead (the old way) it keeps stopping."""
+    taking 1.5 s: re-aimed on the move the arm reaches the contact without a replan; with no
+    re-aim, replanning past 1 cm / 3 deg, it gets there too -- replanning on the move, each
+    new plan joined from where the arm is by then (stopping for each, it never did)."""
     from so101.ik import axis_angle_to_matrix
     from so101.wall_collision import Wall
 
@@ -1747,12 +1930,13 @@ def _retarget_self_test(chain, q_home, R0, t0, k, x):
             if seq.state == "contact" and seq.reached:
                 t_reach = now
                 break
-        out[retarget] = (t_reach, sum("replanning" in s for s in logs))
-    (t_on, n_on), (t_off, n_off) = out[True], out[False]
-    checks = [t_on is not None, n_on <= 1, t_off is None or t_on < t_off, n_off > n_on]
+        out[retarget] = (t_reach, sum("replanning" in s for s in logs), sum("joined on the move" in s for s in logs))
+    (t_on, n_on, _), (t_off, n_off, j_off) = out[True], out[False]
+    checks = [t_on is not None, n_on <= 1, t_off is not None, n_off > n_on, j_off >= 1]
     show = lambda t: "never (40 s)" if t is None else f"{t:.1f} s"  # noqa: E731
     print(f"retarget: {sum(checks)}/{len(checks)} checks; shaking board, 1.5 s plans: contact after {show(t_on)} "
-          f"({n_on} replans) re-aiming on the move, {show(t_off)} ({n_off} replans) replanning")
+          f"({n_on} replans) re-aiming on the move, {show(t_off)} ({n_off} replans, {j_off} joined on the move) "
+          f"replanning on the move")
     return all(checks)
 
 

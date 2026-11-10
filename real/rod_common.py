@@ -14,6 +14,7 @@
 """
 
 import json
+import math
 import os
 from contextlib import contextmanager
 
@@ -100,6 +101,47 @@ class Calibration:
         return float(np.median(z)) - float(self.to_cam_metric(np.zeros(3))[2])
 
 
+REACH_MARGIN_M = 0.005   # reach_check: slack for the IK's position tolerance
+
+
+def _reach_geometry(chain):
+    """What reach_check needs from the chain, computed once: the pan axis (point, direction),
+    the shoulder (2nd joint) origin at pan 0, the farthest the last joint's origin can be from
+    the shoulder (the segments between their origins, all in a line), and the last joint's
+    origin from the tip in the tip frame, split along the rod axis (z: a) and across it (r)."""
+    geo = getattr(chain, "_reach_geo", None)
+    if geo is None:
+        T, axes, org = chain.fk(np.zeros(chain.dof), frames=True)
+        v = T[:3, :3].T @ (org[-1] - T[:3, 3])   # tip -> last joint origin, tip frame
+        geo = dict(pan_p=org[0], pan_a=axes[0], shoulder=org[1],
+                   reach=float(np.sum(np.linalg.norm(np.diff(org[1:], axis=0), axis=1))),
+                   a=float(v[2]), r=float(np.hypot(v[0], v[1])))
+        chain._reach_geo = geo
+    return geo
+
+
+def reach_check(chain, face, n, max_angle_deg):
+    """None, or why the rod's face can't be at `face` with its axis within max_angle_deg of -n
+    (outward normal n) -- from the link lengths alone, in microseconds, before the IK (which
+    takes seconds to give up on such a point). Never rejects a reachable pose: the last
+    joint's origin must be within r + |a| * 2 sin(angle / 2) of face - a n (the rod back from
+    the face, along the normal), and the segments from the shoulder to it, all in a line, are
+    the farthest it can be from the shoulder, which turns with the pan within its limits."""
+    g = _reach_geometry(chain)
+    want = face - g["a"] * n   # the last joint's origin, rod exactly along -n
+    slack = g["r"] + abs(g["a"]) * 2 * math.sin(math.radians(max_angle_deg) / 2) + REACH_MARGIN_M
+    a = g["pan_a"]
+    s = g["shoulder"] - g["pan_p"]
+    t = np.linspace(chain.lower[0], chain.upper[0], 361)[:, None]
+    # the shoulder at each pan angle (Rodrigues about the pan axis)
+    s_t = g["pan_p"] + s * np.cos(t) + np.cross(a, s) * np.sin(t) + a * (a @ s) * (1 - np.cos(t))
+    d = float(np.min(np.linalg.norm(want - s_t, axis=1)))
+    if d > g["reach"] + slack:
+        return (f"out of reach (pre-check: the wrist would be {d * 1e3:.0f} mm from the shoulder, "
+                f"the arm reaches {(g['reach'] + slack) * 1e3:.0f} mm)")
+    return None
+
+
 def plan_contact(chain, model, q_start, point, n, offset, standoff, max_angle_deg, prefix=(), min_line=0.01):
     """Wall-safe path to put the rod's face `offset` out from `point` on a surface
     with outward normal `n` (base frame), the rod's axis along -n.
@@ -117,6 +159,9 @@ def plan_contact(chain, model, q_start, point, n, offset, standoff, max_angle_de
     n = np.asarray(n, dtype=float)
     n = n / np.linalg.norm(n)
     point = np.asarray(point, dtype=float)
+    why = reach_check(chain, point + offset * n, n, max_angle_deg)
+    if why is not None:
+        raise PlanError(why)
     q_c, ok, err, ang = ik_approach(chain, point + offset * n, -n, q0=q_start, q_rest=ROD_Q_REST)
     if not ok:
         raise PlanError(f"out of reach ({err * 1e3:.0f} mm short)")

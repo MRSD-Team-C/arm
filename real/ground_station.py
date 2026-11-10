@@ -48,7 +48,10 @@ the robot), whether the arm is started, its path (with the followed target's
 number) and wall, and the last command's outcome ("not started": START first; "rc stop": the RC switch
 says stop; "no leader arm data": the robot hears no leader frames). With
 --leader-port, the leader arm's angles are streamed to the robot all the time
-(~30 Hz; the robot uses them only in teleop), and the third line shows them.
+(~30 Hz; the robot uses them only in teleop), and the third line shows them. The
+last two (orange): rod_servo's last "disagree:" line, for 3 s -- why the wall from
+the tags and the wall from the depth didn't match in a frame (that frame is not used;
+15 in a row and the wall is dropped and re-acquired).
 """
 
 import argparse
@@ -72,7 +75,7 @@ LEADER_PORT = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B7A001385-if00"
 UI_W = 1280          # bar layout width in px; scaled to the video's width
 BTN_H, BTN_PAD = 44, 10   # button row: button height, padding around and between buttons
 LINE_H = 26          # status text line height
-BAR_H = BTN_H + 2 * BTN_PAD + 3 * LINE_H + 6   # buttons + 3 status lines
+BAR_H = BTN_H + 2 * BTN_PAD + 5 * LINE_H + 6   # buttons + 3 status lines + 2 for the disagree line
 LINK_STALE_S = 2.0   # status older than this: show the link as lost
 VIDEO_STALE_S = 1.0  # newest video frame older than this: show it as stale
 # What the camera sees ahead this close to the arm's base (m; rod_servo's ahead_m, from the
@@ -229,6 +232,25 @@ def _banner(img, lines, y0, color):
 def _alert_banner(img, alert):
     """The robot's alert across the top of the video, one line per " -- " part, white on red."""
     return _banner(img, ["CAN'T PLAN  " + alert.split(" -- ")[0]] + alert.split(" -- ")[1:], 0, (59, 59, 208))
+
+
+def _wrap(s, width, scale, thick, lines):
+    """s split at spaces into at most `lines` lines of at most width px (the last one cut with "...")."""
+    out, cur = [], ""
+    for word in s.split():
+        t = f"{cur} {word}".strip()
+        if cur and cv2.getTextSize(t, cv2.FONT_HERSHEY_SIMPLEX, scale, thick)[0][0] > width:
+            out.append(cur)
+            cur = word
+        else:
+            cur = t
+    out.append(cur)
+    if len(out) > lines:
+        last = " ".join(out[lines - 1:])
+        while last and cv2.getTextSize(last + "...", cv2.FONT_HERSHEY_SIMPLEX, scale, thick)[0][0] > width:
+            last = last[:-1]
+        out = out[:lines - 1] + [last + "..."]
+    return out
 
 
 def _text(img, s, org, color, scale=0.55, thick=1):
@@ -453,6 +475,10 @@ def main():
                          + "  ".join(f"{x:+.0f}" for x in streamer.q))
                 color3 = (255, 255, 0) if status and status.get("mode") == "teleop" else (255, 255, 255)
             line(2, line3, color3)
+            note = st.get("disagree")
+            if note:
+                for i, s in enumerate(_wrap("DISAGREE  " + note, bar.shape[1] - round(20 * k), scale, thick, 2)):
+                    line(3 + i, s, (0, 165, 255))
             if panel is not None:
                 bar = np.hstack([bar, np.vstack([panel, np.zeros((bar_h - panel.shape[0],) + panel.shape[1:],
                                                                   np.uint8)])])

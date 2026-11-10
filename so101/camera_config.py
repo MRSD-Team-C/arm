@@ -33,9 +33,10 @@ DEPTH_MODE = (848, 480, 30)
 # is ~920 px, so lengths scale by 1.5 and areas by 2.25.
 DETECTOR_KWARGS = dict(min_area=675.0, min_radius=30.0, consistency_px=90.0)
 
-# Color exposure, fixed and short: the camera rides on the drone, and the motion blur of
-# a long auto exposure (indoors often 15-30 ms) smears the tags' bits. The blur is the
-# image speed times the exposure: at 30 deg/s (~480 px/s) 20 ms is ~10 px, a whole
+# Color exposure: auto by default. Fixed and short, it fights motion blur: the camera
+# rides on the drone, and the blur of a long auto exposure (indoors often 15-30 ms)
+# smears the tags' bits. The blur is the image speed times the exposure: at 30 deg/s
+# (~480 px/s) 20 ms is ~10 px, a whole
 # module of a 50 mm tag at 0.4 m; 5 ms is ~2.4 px. The gain makes up for the light, and
 # its noise matters far less to the tags than blur does. Depth is not affected (other
 # sensor). ARM_COLOR_EXPOSURE is in the color sensor's unit, 0.1 ms on the D435's RGB
@@ -44,9 +45,9 @@ DETECTOR_KWARGS = dict(min_area=675.0, min_radius=30.0, consistency_px=90.0)
 # (D435 RGB: 0-128, default 64). In good indoor light 50 / 128 gave a mean gray of 94
 # (auto: 113) at 30 fps. Tune both with python -m tools.realsense_viewer --exposure 50
 # --gain 128; rod_servo's perf line shows the image's mean gray (too dark below ~40).
-# Default since 2026-11-10: 5 = 0.5 ms (~0.24 px of blur at 30 deg/s), against the drone's
-# motion; ARM_COLOR_EXPOSURE=50 brings back 5 ms if the image is too dark.
-COLOR_EXPOSURE = os.environ.get("ARM_COLOR_EXPOSURE", "5")
+# Default since 2026-11-10 (later): "auto" -- 0.5 ms fixed was too dark in places (mean gray
+# 37-40). ARM_COLOR_EXPOSURE=5 / 50 fixes it at 0.5 / 5 ms again, with ARM_COLOR_GAIN.
+COLOR_EXPOSURE = os.environ.get("ARM_COLOR_EXPOSURE", "auto")
 COLOR_GAIN = os.environ.get("ARM_COLOR_GAIN", "128")
 
 
