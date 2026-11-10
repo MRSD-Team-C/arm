@@ -96,7 +96,7 @@ and the new plan is joined from wherever it is by then ("joined on the move"). I
 stops to replan only when the wall comes into the rest of its path. A new target
 drops the plan for the old one at once (not computed any further), and a point out
 of the arm's reach is turned down before any IK ("pre-check"). Speeds are by the
-clock, not a step a frame: `--speed-deg-s 40` along transits and home,
+clock, not a step a frame: `--speed-deg-s 50` along transits and home,
 `--line-speed-deg-s 20` on the straight lines into and at the wall. Board out of view: holds, then backs out and steps home
 after 3 s. The target and the contact distance are taken on the depth wall;
 the tags only place the point within it.
@@ -105,7 +105,7 @@ the tags only place the point within it.
 
 | Where | Line | Meaning |
 |---|---|---|
-| HUD | `tags vs depth wall: x mm, y deg` | At the tags in view, as checked. Should be within a few mm / deg (still, 3 tags: ~1 mm, 0.2 deg; 1 tag: ~2 mm, 2 deg). Past 15 mm / 10 deg: `-- disagree, board not used`. |
+| HUD | `tags vs depth wall: x mm, y deg` | At the tags in view, as checked. Should be within a few mm / deg (still, 3 tags: ~1 mm, 0.2 deg; 1 tag: ~2 mm, 2 deg). Past 25 mm / 12 deg (`WALL_AGREE_M` / `WALL_AGREE_DEG`): `-- disagree, board not used`. |
 | Terminal | `disagree: ... mm, ... deg ...; this frame's tags alone ...; tags [...], arm <state>` | Why a frame was not used (at most once a second). The filtered numbers off but the frame's own fine: the wall or camera moved faster than the filter follows. Both off with 1 tag: that tag's tilt (occluded, blurred). Distance off with all tags: the depth wall is on something else (re-acquired after 15 frames). |
 | HUD | `model face: ... off the surface` | Where the model (from the joint readings) puts the rod. |
 | Terminal | `settled -- face X mm off the wall ... command - reading deg [...]` | Once per contact: the real gap by the readings, and each joint's sag. |

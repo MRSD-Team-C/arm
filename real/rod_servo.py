@@ -145,8 +145,11 @@ DISAGREE_S = 3.0           # how long the ground station shows the last "disagre
 STARTUP_BEAT_S = 90.0      # real.arm_guard: startup (home, camera, planner) may take this long without a heartbeat
 SHUTDOWN_BEAT_S = 90.0     # and the way home at the end (30 s of back-out at most, then the steps home)
 CONTACT_VIOLATION_M = 0.002  # at contact: back out when the wall comes this far into the clearance
-WALL_AGREE_DEG = 10.0      # the board's tags vs the depth wall: farther apart, the board isn't used that frame
-WALL_AGREE_M = 0.015
+# the board's tags vs the depth wall: farther apart, the board isn't used that frame. Was 15 mm / 10 deg:
+# in the 2026-11-10 flight 102 frames were refused, 30 % within 25 mm / 12 deg (the pose filter lagging the
+# drone), while single-tag flips are 30-100 deg off. The contact distance comes from the depth wall anyway.
+WALL_AGREE_DEG = 12.0
+WALL_AGREE_M = 0.025
 WALL_DISAGREE_FRAMES = 15  # this many frames in a row: drop the wall estimate and re-acquire it
 # Teleop: B = leader wrist roll + this. The leader's roll reads 0 with its trigger's
 # axis parallel to wrist_flex's and both rising the same way (Homing_Offset 200,
@@ -190,8 +193,9 @@ class Params:
     home_after_s: float = 3.0
     step_rad: float = math.radians(1.0)        # path sample spacing: transits, home, escapes
     line_step_rad: float = math.radians(0.5)   # ... straight lines: approach, contact, back-out
-    speed_rad_s: float = math.radians(40.0)    # joint speed along transits, home, escapes
-    line_speed_rad_s: float = math.radians(20.0)   # ... along straight lines (into / at the wall)
+    speed_rad_s: float = math.radians(50.0)    # joint speed along transits, home, escapes
+    line_speed_rad_s: float = math.radians(20.0)   # ... along straight lines (into / at the wall); 25 made
+    #   following a shaking board at 15 Hz fail more often (simulated: 7 of 8 reached, against 8 of 8)
     max_lag_rad: float = math.radians(10.0)
 
 
@@ -1155,7 +1159,7 @@ def main():
                         "every 50 ms")
     g.add_argument("--approach-step-deg", type=float, default=0.5,
                    help="path sample spacing on the straight lines into and at the wall (deg)")
-    g.add_argument("--speed-deg-s", type=float, default=40.0,
+    g.add_argument("--speed-deg-s", type=float, default=50.0,
                    help="joint speed along a transit, home (deg/s; by the clock, not a step a frame)")
     g.add_argument("--line-speed-deg-s", type=float, default=20.0,
                    help="joint speed on the straight lines into and at the wall (deg/s)")
@@ -1794,11 +1798,11 @@ def _snap_self_test(calib, R0, t0):
               snapped is not None and np.linalg.norm(snapped.point(x) - true_p) < 0.001,
               snap_to_wall(far, wall, cam) is None, snap_to_wall(off_m, wall, cam) is None]
     # A large board (the 2 x 2 wall) seen 0.6 m from its origin: the tags in view place
-    # their own surroundings right but are tilted 2 deg. Snapped at them (the pivot) a target
-    # 4 cm away lands right; at the origin, the tilt puts the origin 2 cm off the wall: refused.
+    # their own surroundings right but are tilted 3 deg. Snapped at them (the pivot) a target
+    # 4 cm away lands right; at the origin, the tilt puts the origin 3 cm off the wall: refused.
     xp = np.array([0.6, 0.0, 0.0])
     true = BoardFrame(R0, t0, calib.k)
-    R_tilt = axis_angle_to_matrix(R0[:, 1], math.radians(2.0)) @ R0
+    R_tilt = axis_angle_to_matrix(R0[:, 1], math.radians(3.0)) @ R0
     t_tilt = true.point(xp) - calib.k * (R_tilt @ xp)
     xt = xp + np.array([0.03, -0.02, 0.0])
     at_pivot = snap_to_wall(BoardFrame(R_tilt, t_tilt, calib.k, xp), wall, cam)
@@ -1809,7 +1813,7 @@ def _snap_self_test(calib, R0, t0):
     print(f"snap to wall: {sum(checks)}/{len(checks)} checks; a point 13 cm off the origin, seen 4 deg tilted and "
           f"6 mm off: {np.linalg.norm(seen.point(x) - true_p) * 1e3:.1f} mm -> "
           f"{np.linalg.norm(snapped.point(x) - true_p) * 1e3 if snapped else float('nan'):.1f} mm; "
-          f"wall seen 0.6 m from its origin, 2 deg tilt: target {err_pivot * 1e3:.2f} mm off snapped at the tags, "
+          f"wall seen 0.6 m from its origin, 3 deg tilt: target {err_pivot * 1e3:.2f} mm off snapped at the tags, "
           f"origin {abs(wall.distance(t_tilt)) * 1e3:.0f} mm off the wall ({'refused' if at_origin is None else 'USED'})")
     return all(checks)
 
