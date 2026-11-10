@@ -44,7 +44,9 @@ DETECTOR_KWARGS = dict(min_area=675.0, min_radius=30.0, consistency_px=90.0)
 # (D435 RGB: 0-128, default 64). In good indoor light 50 / 128 gave a mean gray of 94
 # (auto: 113) at 30 fps. Tune both with python -m tools.realsense_viewer --exposure 50
 # --gain 128; rod_servo's perf line shows the image's mean gray (too dark below ~40).
-COLOR_EXPOSURE = os.environ.get("ARM_COLOR_EXPOSURE", "50")
+# Default since 2026-11-10: 5 = 0.5 ms (~0.24 px of blur at 30 deg/s), against the drone's
+# motion; ARM_COLOR_EXPOSURE=50 brings back 5 ms if the image is too dark.
+COLOR_EXPOSURE = os.environ.get("ARM_COLOR_EXPOSURE", "5")
 COLOR_GAIN = os.environ.get("ARM_COLOR_GAIN", "128")
 
 
