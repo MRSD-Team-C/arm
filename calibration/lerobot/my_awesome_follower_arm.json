@@ -2,7 +2,7 @@
     "shoulder_pan": {
         "id": 1,
         "drive_mode": 0,
-        "homing_offset": -771,
+        "homing_offset": -762,
         "range_min": 887,
         "range_max": 3260
     },

@@ -46,7 +46,7 @@ from so101.apriltag_grid import (AprilTagDetector, camera_matrix, distorted_to_p
 from so101.camera_config import start_camera
 from so101.ik import Chain, ROD_TIP_LINK, ROD_URDF
 
-PORT = "/dev/ttyACM0"
+from real.rod_common import PORT   # the follower by its USB serial (never another arm on ttyACM0)
 ROBOT_ID = "my_awesome_follower_arm"
 CALIB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "calibration")
 BOARD_PATH = os.path.join(CALIB_DIR, "target_board.json")

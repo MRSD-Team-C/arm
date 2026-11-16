@@ -1,44 +1,44 @@
 {
   "R": [
     [
-      0.03615428064079428,
-      0.0002701340720571285,
-      0.9993461837716352
+      0.092913407310998,
+      -0.0121333059417477,
+      0.9956002619670126
     ],
     [
-      0.999318199992992,
-      0.007478648399776865,
-      -0.036155289804961244
+      0.9954882730781914,
+      0.02045469238848534,
+      -0.09265367625244694
     ],
     [
-      -0.0074835255137485415,
-      0.9999719980307928,
-      4.352584143084029e-07
+      -0.019240501699832224,
+      0.9997171542222414,
+      0.01397907894399233
     ]
   ],
   "t": [
-    0.09844742138669793,
-    -0.03781359241610157,
-    -0.026088805255461586
+    0.09815346815720792,
+    -0.035764931965996956,
+    -0.025691342383840545
   ],
   "note": "base = R @ (k * camera point) + t; camera points from tag poses use tag_size_m below as given and are scaled by k (equivalently, use effective_tag_size_m and scale the board's geometry by k)",
-  "tag_scale_k": 0.9896154321033123,
+  "tag_scale_k": 0.9886424251212018,
   "k_from": "depth",
   "tag_size_m": 0.0376,
-  "effective_tag_size_m": 0.03720954024708454,
+  "effective_tag_size_m": 0.03717295518455719,
   "kinematics": {
     "D_m": 0.12,
     "L_m": 0.075,
     "joint_zero_offsets_deg": {
-      "shoulder_lift": -0.3628090926367714,
-      "elbow_flex": -6.500573934355752,
-      "wrist_flex": -4.604466518803945,
-      "wrist_roll": -1.1424531657914792,
-      "rod_tilt": 0.18047219796738426
+      "shoulder_lift": -3.129503731063665,
+      "elbow_flex": -9.526370393660114,
+      "wrist_flex": -2.9817287777256754,
+      "wrist_roll": -1.2835671744367905,
+      "rod_tilt": 1.8944144195035935
     },
     "note": "model joint angle = servo reading + offset (applied in software, not in the servos)",
-    "wrist_roll_zero_offset_deg": -1.1424531657914792,
-    "rod_tilt_zero_offset_deg": 0.18047219796738426
+    "wrist_roll_zero_offset_deg": -1.2835671744367905,
+    "rod_tilt_zero_offset_deg": 1.8944144195035935
   },
   "free": [
     "rx",
@@ -53,7 +53,7 @@
     "d_elbow",
     "d_wflex"
   ],
-  "captures": 55,
+  "captures": 60,
   "used": [
     0,
     1,
@@ -75,6 +75,7 @@
     17,
     18,
     19,
+    20,
     21,
     22,
     23,
@@ -109,13 +110,17 @@
     52,
     53,
     54,
-    55
+    55,
+    57,
+    58,
+    59,
+    60
   ],
   "excluded": [
-    20
+    56
   ],
   "min_tags": 1,
-  "position_rms_mm": 4.296220586006132,
-  "loo_rms_mm": 4.590965725866461,
-  "axis_rms_deg": 5.549100648988082
+  "position_rms_mm": 4.215400609216446,
+  "loo_rms_mm": 4.464009397475722,
+  "axis_rms_deg": 3.698765220446525
 }
