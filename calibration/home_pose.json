@@ -1,0 +1,9 @@
+{
+  "shoulder_pan.pos": 3.4725274725274726,
+  "shoulder_lift.pos": 6.945054945054945,
+  "elbow_flex.pos": 93.05494505494505,
+  "wrist_flex.pos": -87.38461538461539,
+  "wrist_roll.pos": 0.08791208791208792,
+  "gripper.pos": 0.3516483516483517,
+  "arm": "rod"
+}
