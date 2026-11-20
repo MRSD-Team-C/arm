@@ -22,6 +22,9 @@ Commands (Command.op):
                back to target following (only while started)
   grid         real.tag_servo's target grid: spacing_mm, radius_mm and/or half
                (grid points each side of the tag), like its window's trackbars
+  hover_on     the drone holds itself at the wall (real.wall_hover): rod_servo picks
+               the tag nearest the image centre as the reference, now
+  hover_off    stop that: PX4 back to Position
 
 Leader frames (op "leader") are the exception: the SO-101 leader arm's joint
 angles (deg; gripper 0-100), streamed by the ground station at ~30 Hz. They
@@ -68,7 +71,7 @@ from collections import OrderedDict
 from dataclasses import asdict, dataclass
 
 OPS = ("heartbeat", "start", "stop", "select_at", "select_id", "release", "home", "reset_wall", "mode",
-       "grid")
+       "grid", "hover_on", "hover_off")
 MODES = ("auto", "teleop")
 # grid fields: (name, type, min, max) -- the ranges of real.tag_servo's trackbars
 GRID_FIELDS = (("spacing_mm", float, 1.0, 300.0), ("radius_mm", float, 0.0, 100.0), ("half", int, 0, 8))

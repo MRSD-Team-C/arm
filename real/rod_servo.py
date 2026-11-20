@@ -72,8 +72,19 @@ Controls (video window):
   click       follow the circle, or the board point, under the click
   0 / r       release the target: back out, hold, home after --home-after-s
   w           drop the wall estimate and re-acquire it
+  h           the drone's HOVER on / off (as the ground station's button; below)
   Esc         back out, step home, quit (SIGTERM, SIGINT and SIGHUP do the same;
               the torque is released on disconnect)
+
+Drone hover (--hover-port, real.wall_hover, real.hover_link): HOVER in the ground
+station picks the board tag nearest the image centre; from then on every frame sends
+wall_hover where that board point is (whole-board PnP) and the depth wall plane, in the
+camera frame, and wall_hover flies PX4 in Offboard to hold the camera --distance-m off
+the wall with the point where it was. The arm is not involved and goes on with its own
+target. HOVER OFF, the ground station's link dropping, or quitting ends it.
+
+Simulation (sim/run_sim.sh): --camera gz takes the frames from Gazebo, --arm fake moves
+a kinematic stand-in instead of the motor bus (real.fake_arm).
 
 Failures: an error in the loop (the camera gone, the motor bus, a bug) is
 handled like Esc. A contact plan still running after --plan-timeout-s fails
@@ -118,6 +129,12 @@ import math
 import multiprocessing
 import os
 import signal
+
+# One BLAS thread, as in the Docker image (Dockerfile): numpy's OpenBLAS threads made the wall fit
+# slower and hungrier, and outside the container (the desktop, the simulation) they took 20+ cores and
+# starved Gazebo / PX4 SITL. Before numpy is imported; the planner process inherits it.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
 import time
 from concurrent.futures import Future, ProcessPoolExecutor
 from contextlib import nullcontext
@@ -984,6 +1001,34 @@ def draw_overlay(img, intr, calib, chain, q, dets, corners, pose, board, circle_
         text(s, 25 + 24 * n, c)
 
 
+def draw_hover(img, intr, hover, now):
+    """The drone's hover reference on the video: a cyan cross where the reference tag's centre was
+    at the click (where the drone holds it), a circle where it is now, and a line with the state."""
+    from so101.apriltag_grid import project_points
+
+    if hover is None or hover.ref is None or not hover.engage or hover.ref["cam"] is None:
+        return
+    ref_uv = project_points(intr, hover.ref["cam"])[0]
+    cyan = (255, 255, 0)
+    if np.all(np.isfinite(ref_uv)):
+        c = tuple(np.round(ref_uv).astype(int))
+        cv2.drawMarker(img, c, cyan, cv2.MARKER_CROSS, 40, 2, cv2.LINE_AA)
+        if hover.tag_cam is not None:
+            uv = project_points(intr, hover.tag_cam)[0]
+            if np.all(np.isfinite(uv)):
+                p = tuple(np.round(uv).astype(int))
+                cv2.circle(img, p, 12, cyan, 2, cv2.LINE_AA)
+                cv2.line(img, c, p, cyan, 1, cv2.LINE_AA)
+    st = hover.describe(now)
+    s = f"HOVER tag #{st['tag']}: " + (f"{st.get('state')} (PX4 {st.get('px4')})" if st["controller"]
+                                       else "no answer from wall_hover")
+    if st.get("d") is not None:
+        s += f"  d {st['d']:.3f} -> {st['d_ref']:.3f} m" if st.get("d_ref") is not None else f"  d {st['d']:.3f} m"
+    y = img.shape[0] - 20
+    cv2.putText(img, s, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 4, cv2.LINE_AA)
+    cv2.putText(img, s, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.7, cyan, 2, cv2.LINE_AA)
+
+
 class Perf:
     """Loop rate, mean ms per stage (lap() after each) and plan times, printed every
     every_s -- to see what the loop costs next to other loads on the Jetson."""
@@ -1192,6 +1237,15 @@ def main():
     g.add_argument("--display", choices=("window", "none"),
                    default="window" if os.environ.get("DISPLAY") else "none")
     g.add_argument("--port", default=PORT, help="serial port of the arm's motor bus")
+    g.add_argument("--hover-port", type=int, default=5007,
+                   help="the drone's wall hover (real.wall_hover) on this localhost UDP port: HOVER in the ground "
+                        "station (or h in the window) holds the drone at the wall; 0: off")
+    g = p.add_argument_group("simulation (sim/run_sim.sh)")
+    g.add_argument("--camera", choices=("realsense", "gz"), default="realsense",
+                   help="gz: the simulated D435 from Gazebo, through sim/gz_image_bridge.py")
+    g.add_argument("--gz-socket", default=None, help="the camera bridge's socket (default: its own default)")
+    g.add_argument("--arm", choices=("real", "fake"), default="real",
+                   help="fake: no motor bus, a kinematic stand-in (real.fake_arm) that follows the commands")
     g.add_argument("--guard-port", type=int, default=None,
                    help="heartbeat to real.arm_guard on this localhost UDP port (the guard sets it)")
     g.add_argument("--perf-s", type=float, default=5.0,
@@ -1226,8 +1280,8 @@ def main():
     from real.video_stream import H264UdpStreamer, MjpegServer, RawFrameServer
     from so101.apriltag_grid import AprilTagDetector, camera_matrix, project_points
     from so101.board import board_pose, tag_corners, tags_center
-    import pyrealsense2 as rs
-    from so101.camera_config import COLOR_EXPOSURE, COLOR_GAIN, start_camera
+    from real.hover_link import HoverLink
+    from so101.camera_config import COLOR_EXPOSURE, COLOR_GAIN, RealSenseCamera
     from so101.wall_collision import WallTracker, arm_skeleton, depth_to_points
 
     board = json.load(open(args.board))
@@ -1257,12 +1311,17 @@ def main():
 
     # Torque released on disconnect only once the arm is home (set at the end): after an
     # error on the way it holds, for real.arm_guard to bring it home.
-    robot = make_robot(args.port, max(args.max_step_deg, args.approach_step_deg, args.teleop_step_deg,
-                                      (args.speed_deg_s + args.line_speed_deg_s) * MAX_TICK_S)
-                       + args.max_lag_deg,
-                       release_on_exit=False)
-    robot.bus.connect()
-    start_robot(robot)
+    if args.arm == "fake":
+        from real.fake_arm import FakeRodArm
+        robot = FakeRodArm(start=home)
+        print("arm: fake (kinematic stand-in, no motor bus)")
+    else:
+        robot = make_robot(args.port, max(args.max_step_deg, args.approach_step_deg, args.teleop_step_deg,
+                                          (args.speed_deg_s + args.line_speed_deg_s) * MAX_TICK_S)
+                           + args.max_lag_deg,
+                           release_on_exit=False)
+        robot.bus.connect()
+        start_robot(robot)
     beat = Heartbeat(args.guard_port)   # from here on real.arm_guard takes over if this process dies
     beat.send("startup", deadline_s=STARTUP_BEAT_S, cfg=dict(
         calib=args.calib, port=args.port, max_step_deg=args.max_step_deg, approach_step_deg=args.approach_step_deg,
@@ -1274,11 +1333,15 @@ def main():
     # No depth-to-color alignment (~12 ms a frame on the Jetson): the wall only needs a
     # sparse point cloud, deprojected from the raw depth image and moved into the color
     # camera's frame with the factory extrinsics.
-    pipeline, _, intr, depth_scale = start_camera(COLOR_EXPOSURE, COLOR_GAIN)   # fixed, short: motion blur
-    depth_profile = pipeline.get_active_profile().get_stream(rs.stream.depth).as_video_stream_profile()
-    depth_intr = depth_profile.get_intrinsics()
-    ex = depth_profile.get_extrinsics_to(pipeline.get_active_profile().get_stream(rs.stream.color))
-    depth_R, depth_t = np.array(ex.rotation).reshape(3, 3), np.array(ex.translation)  # p_color = p @ R + t
+    if args.camera == "gz":
+        from sim.gz_camera import DEFAULT_SOCKET, GzCamera
+        camera = GzCamera(args.gz_socket or DEFAULT_SOCKET)
+        print(f"camera: Gazebo ({args.gz_socket or DEFAULT_SOCKET})")
+    else:
+        camera = RealSenseCamera(COLOR_EXPOSURE, COLOR_GAIN)
+    intr, depth_intr = camera.intr, camera.depth_intr
+    depth_R, depth_t = camera.depth_R, camera.depth_t   # p_color = p @ R + t
+    hover = HoverLink(args.hover_port) if args.hover_port else None
     K = camera_matrix(intr)
     detector = AprilTagDetector(board["tag_size_m"])
     corners = tag_corners(board)
@@ -1346,13 +1409,8 @@ def main():
     try:
         while not stop:
             perf.lap()
-            frames = pipeline.wait_for_frames(5000)
+            color, depth_m, _ = camera.wait(5.0)
             perf.lap("wait")
-            color_frame, depth_frame = frames.get_color_frame(), frames.get_depth_frame()
-            if not color_frame or not depth_frame:
-                continue
-            color = np.asanyarray(color_frame.get_data()).copy()
-            depth_m = np.asanyarray(depth_frame.get_data()).astype(np.float32) * depth_scale
             now = time.time()
             fps = 0.9 * fps + 0.1 / max(now - t_prev, 1e-6)
             t_prev = now
@@ -1443,6 +1501,12 @@ def main():
                     results[c.seq] = "teleop mode"
                 elif c.op == "grid":
                     results[c.seq] = "no grid: the board's circles are fixed"
+                elif c.op == "hover_on":   # the drone, not the arm: independent of START / STOP / teleop
+                    results[c.seq] = (hover.start(dets, corners, w, h) if hover is not None
+                                      else "hover off here (--hover-port 0)")
+                elif c.op == "hover_off":
+                    if hover is not None:
+                        hover.stop("HOVER OFF from the ground station")
                 elif c.op in ("select_at", "select_id") and not allowed:
                     results[c.seq] = "not started" if rc_ok else "rc stop"
                 elif c.op == "select_at":
@@ -1452,6 +1516,8 @@ def main():
             link_ok = link is not None and link.link_ok(now)
             if link_was_ok and not link_ok:
                 stop_arm(f"LINK LOST: no word from the ground station for {args.link_timeout_s:.0f} s")
+                if hover is not None:
+                    hover.stop("ground station link lost")
             link_was_ok = link_ok
             if h264 is not None:   # to the ground station while it is heard (nothing otherwise)
                 h264.set_destination(args.h264_host or (link.peer[0] if link_ok else None))
@@ -1506,6 +1572,9 @@ def main():
             # of view the tracker may wander onto anything in its band (a hand, the background).
             if frame is not None:
                 trusted_wall = wall
+            if hover is not None:   # the drone's hover: this frame's tag point and wall plane, its answer
+                hover.send(now, frame, wall, calib, depth_m)   # frame: filtered, on the depth wall
+                hover.poll(now)
             perf.lap("wall")
             q_cmd = None
             if mode == "teleop":
@@ -1549,6 +1618,7 @@ def main():
 
             draw_overlay(color, intr, calib, chain, q, dets, corners, pose, board, circle_uv, target, seq, wall,
                          frame, tag_frame, facing_away, fps, local=link is None, windows=tag_windows.windows)
+            draw_hover(color, intr, hover, now)
             if link is not None and (cmds or now - t_status >= 0.5):
                 t_status = now
                 link.send_status(dict(
@@ -1568,7 +1638,8 @@ def main():
                     teleop_err=round(teleop.err) if mode == "teleop" and teleop_engaged else None,
                     alert=alert[0] if alert is not None and now - alert[1] < ALERT_S else None,
                     disagree=disagree_note[0] if disagree_note is not None and now - disagree_note[1] < DISAGREE_S
-                    else None))
+                    else None,
+                    hover=hover.describe(now) if hover is not None else None))
             if streamer is not None:
                 streamer.publish(color)
             if raw_out is not None:
@@ -1590,6 +1661,13 @@ def main():
                     print("dropping the wall estimate -- re-acquiring it through the board")
                     tracker.reset()
                     trusted_wall = None
+                elif key == ord("h") and hover is not None:
+                    if hover.engage:
+                        hover.stop("h in the window")
+                    else:
+                        why = hover.start(dets, corners, w, h)
+                        if why != "ok":
+                            print(f"HOVER: {why}")
     except Exception as e:   # the camera gone, the motor bus, a bug: still back out and go home
         traceback.print_exc()
         stop.append(f"ERROR {e!r}")
@@ -1615,7 +1693,13 @@ def main():
             planner.shutdown(wait=False, cancel_futures=True)
             if plan_log is not None:
                 plan_log.close()
-            pipeline.stop()
+            if hover is not None:
+                hover.stop(f"rod_servo quitting ({stop[0] if stop else 'exit'})")
+                for _ in range(3):   # tell wall_hover: it hands the drone back to Position
+                    hover.send(time.time(), None, None, calib, np.zeros((4, 4), np.float32))
+                    time.sleep(0.05)
+                hover.close()
+            camera.stop()
             if args.display == "window":
                 cv2.destroyAllWindows()
             if trigger is not None:

@@ -9,6 +9,7 @@ calibration) with the camera's auto exposure.
 """
 
 import os
+import time
 
 import pyrealsense2 as rs
 
@@ -94,3 +95,36 @@ def start_camera(exposure="auto", gain=COLOR_GAIN):
     intr = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
     align = rs.align(rs.stream.color)
     return pipeline, align, intr, depth_scale
+
+
+class RealSenseCamera:
+    """The D435 as real.rod_servo reads it: color + raw depth (not aligned -- the wall needs
+    only a sparse cloud, deprojected with the depth stream's own intrinsics and moved into
+    the color frame with the factory extrinsics; alignment costs ~12 ms a frame on the
+    Jetson). Same face as sim/gz_camera.GzCamera: wait() -> (color BGR, depth m, time),
+    intr (color), depth_intr, depth_R / depth_t (p_color = p_depth @ depth_R + depth_t)."""
+
+    def __init__(self, exposure=COLOR_EXPOSURE, gain=COLOR_GAIN):
+        import numpy as np
+
+        self._np = np
+        self.pipeline, _, self.intr, self.depth_scale = start_camera(exposure, gain)
+        active = self.pipeline.get_active_profile()
+        depth_profile = active.get_stream(rs.stream.depth).as_video_stream_profile()
+        self.depth_intr = depth_profile.get_intrinsics()
+        ex = depth_profile.get_extrinsics_to(active.get_stream(rs.stream.color))
+        self.depth_R, self.depth_t = np.array(ex.rotation).reshape(3, 3), np.array(ex.translation)
+
+    def wait(self, timeout_s=5.0):
+        np = self._np
+        while True:
+            frames = self.pipeline.wait_for_frames(int(timeout_s * 1000))
+            color_frame, depth_frame = frames.get_color_frame(), frames.get_depth_frame()
+            if color_frame and depth_frame:
+                break
+        color = np.asanyarray(color_frame.get_data()).copy()
+        depth = np.asanyarray(depth_frame.get_data()).astype(np.float32) * self.depth_scale
+        return color, depth, time.time()
+
+    def stop(self):
+        self.pipeline.stop()

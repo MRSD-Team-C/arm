@@ -476,3 +476,37 @@ local UDP port. Check it on its own with
 `docker compose run --rm servo python -m real.mavlink_trigger`, then start
 the servo with `ARM_MAVLINK_URL=... docker compose run ...`.
 
+
+**Drone wall hover (`real.wall_hover`).** Fly the drone to the wall in Position
+mode, the board in the arm camera's view, then click **HOVER** in the ground
+station. rod_servo picks the board tag nearest the image centre as the
+reference; `real.wall_hover` then switches PX4 to Offboard on its own and holds
+the drone with two PID loops on the Jetson, sent to PX4 as position setpoints
+(local NED, the yaw held as it was at the click):
+
+- depth (forward / back): the camera's perpendicular distance to the wall plane
+  fit to the D435 depth, brought slowly (`--approach-speed`, 0.05 m/s) to
+  `--distance-m` (0.35 m);
+- tag (left / right, up / down): the reference tag's centre, placed every frame
+  by the whole board's pose (all visible tags, jump-filtered, laid onto the depth
+  wall), held where it was in the camera at the click.
+
+**HOVER OFF** (or the ground station's link dropping, or `docker stop`) hands
+the drone back in Position mode. The pilot can take over at any time: switching
+modes or moving the sticks (with `COM_RC_OVERRIDE` set for Offboard), after which
+wall_hover stops commanding. It holds an axis whose measurement is missing,
+leaves after 3 s without the tag, backs off below 0.25 m, backs off blind when
+the depth vanishes up close (the D435 sees nothing nearer than ~0.2 m), and PX4's
+own Offboard-loss failsafe covers wall_hover dying. The arm is independent of
+all this: START / targets / TELEOP work as before while the drone holds.
+
+wall_hover needs its own MAVLink link to the Cube (`HOVER_MAVLINK_URL`; never the
+VIO FTDI cable):
+
+```
+HOVER_MAVLINK_URL=/dev/ttyXXX docker compose run -d --name wall-hover --rm wall-hover
+python -m real.wall_hover --self-test     # offline: simulated vehicle and camera
+```
+
+PX4 parameters to check before flying it: `COM_OF_LOSS_T` (Offboard loss
+timeout), `COM_OBL_RC_ACT` (0: Position), `COM_RC_OVERRIDE` (Offboard bit).

@@ -30,6 +30,10 @@ Controls: buttons under the video (grayed out while they would be refused).
   RELEASE      drop the target and return home now, still started: sent as STOP
                then START (a plain release makes the robot hold for its
                --home-after-s first)
+  HOVER        (rod_servo with real.wall_hover running) the drone holds itself at the
+               wall: the tag nearest the image centre now is the reference, PX4 goes
+               to Offboard. HOVER OFF hands it back in Position mode. Independent of
+               START / STOP: the arm goes on with its own target meanwhile
   QUIT         quit the ground station only (also q / Esc) -- the robot stops
                (target released, arm home) once it stops hearing heartbeats
                (--link-timeout-s)
@@ -75,7 +79,7 @@ LEADER_PORT = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B7A001385-if00"
 UI_W = 1280          # bar layout width in px; scaled to the video's width
 BTN_H, BTN_PAD = 44, 10   # button row: button height, padding around and between buttons
 LINE_H = 26          # status text line height
-BAR_H = BTN_H + 2 * BTN_PAD + 5 * LINE_H + 6   # buttons + 3 status lines + 2 for the disagree line
+BAR_H = BTN_H + 2 * BTN_PAD + 6 * LINE_H + 6   # buttons + 4 status lines + 2 for the disagree line
 LINK_STALE_S = 2.0   # status older than this: show the link as lost
 VIDEO_STALE_S = 1.0  # newest video frame older than this: show it as stale
 # What the camera sees ahead this close to the arm's base (m; rod_servo's ahead_m, from the
@@ -265,6 +269,25 @@ def _text(img, s, org, color, scale=0.55, thick=1):
     cv2.putText(img, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color, thick, cv2.LINE_AA)
 
 
+def _hover_line(hv):
+    """(text, color) of the drone hover's status line, from rod_servo's status "hover"."""
+    if hv is None:
+        return "drone hover: not available (rod_servo --hover-port 0, or no link)", (160, 160, 160)
+    if hv.get("engage"):
+        e = hv.get("err_mm") or [None] * 3
+        f = lambda x: "--" if x is None else f"{x:+.0f}"   # noqa: E731
+        s = (f"HOVER tag #{hv.get('tag')}: {hv.get('state', '?')} (PX4 {hv.get('px4')})" if hv.get("controller")
+             else f"HOVER tag #{hv.get('tag')}: waiting for wall_hover")
+        if hv.get("d") is not None and hv.get("d_ref") is not None:
+            s += f"  |  d {hv['d']:.3f} -> {hv['d_ref']:.3f} m  |  err mm: depth {f(e[0])}  x {f(e[1])}  y {f(e[2])}"
+        if hv.get("note"):
+            s += f"  |  {hv['note']}"
+        return s, (255, 255, 0)
+    if hv.get("ended"):
+        return f"drone hover: ended -- {hv['ended']}", (0, 165, 255)
+    return ("drone hover: off" + ("" if hv.get("controller") else " (wall_hover not running)")), (160, 160, 160)
+
+
 def _draw_buttons(bar, buttons, k, pressed=None):
     """Draw `buttons` (dicts: label, color, enabled, active; "right": True packs it on
     the right) in one row at the top of `bar`, sized for its width (k = width / UI_W).
@@ -432,6 +455,12 @@ def main():
                 dict(label="QUIT", color=(60, 60, 60), enabled=True, active=False, action=quit_,
                      right=True),
             ]
+            hv = st.get("hover")   # the drone's wall hover (rod_servo --hover-port, real.wall_hover)
+            hover_on = bool(hv and hv.get("engage"))
+            buttons.insert(4, dict(label="HOVER OFF" if hover_on else "HOVER", color=(160, 110, 30),
+                                   enabled=hv is not None, active=hover_on,
+                                   action=(lambda: send("hover_off", "hover off")) if hover_on else
+                                   (lambda: send("hover_on", "hover: hold the drone at the wall"))))
             pressed = ui["pressed"][0] if ui["pressed"] and now - ui["pressed"][1] < 0.2 else None
             _draw_buttons(bar, buttons, k, pressed)
             ui["buttons"], ui["bar_y"] = buttons, frame.shape[0]
@@ -475,10 +504,11 @@ def main():
                          + "  ".join(f"{x:+.0f}" for x in streamer.q))
                 color3 = (255, 255, 0) if status and status.get("mode") == "teleop" else (255, 255, 255)
             line(2, line3, color3)
+            line(3, *_hover_line(hv if st else None))
             note = st.get("disagree")
             if note:
                 for i, s in enumerate(_wrap("DISAGREE  " + note, bar.shape[1] - round(20 * k), scale, thick, 2)):
-                    line(3 + i, s, (0, 165, 255))
+                    line(4 + i, s, (0, 165, 255))
             if panel is not None:
                 bar = np.hstack([bar, np.vstack([panel, np.zeros((bar_h - panel.shape[0],) + panel.shape[1:],
                                                                   np.uint8)])])

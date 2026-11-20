@@ -44,3 +44,26 @@ services:
     # real.arm_guard runs rod_servo and brings the arm home if it crashes or hangs.
     command: [python, -m, real.arm_guard, --, --remote, "udp:5005", --h264-port, "5600", --stream-port, "8080",
               --display, none, --plan-log, logs]
+
+  # The drone's wall hover (real.wall_hover): HOVER in the ground station puts PX4 in Offboard and holds
+  # the arm camera 0.35 m off the wall, on the tag nearest the image centre at the click; rod_servo (the
+  # servo service) sends it the measurements on localhost. Needs a MAVLink link to the Cube of its own --
+  # never the VIO FTDI cable (it refuses it): HOVER_MAVLINK_URL, e.g. a serial device or udpin:... from
+  # mavlink-router. Never auto-started; start it after the servo:
+  #   HOVER_MAVLINK_URL=/dev/ttyXXX docker compose run -d --name wall-hover --rm wall-hover
+  #   docker stop wall-hover     # hands the drone back in Position mode first
+  wall-hover:
+    image: so101-servo
+    build: .
+    restart: "no"
+    init: true
+    stop_grace_period: 10s
+    network_mode: host
+    privileged: true
+    environment:
+      - HOVER_MAVLINK_URL
+    volumes:
+      - /dev:/dev
+      - ./logs:/app/logs
+    command: [python, -m, real.wall_hover, --mavlink, "${HOVER_MAVLINK_URL:?set HOVER_MAVLINK_URL to the Cube link}",
+              --log, logs]
