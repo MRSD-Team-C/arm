@@ -47,15 +47,13 @@ Wall map (under the video, right of the buttons; not on the video): the whole ta
 wall from --board (calibration/wall_board.json: the four sheets, their tags and
 circles C1-C4, in blue), with the robot's target on it -- magenta, green once the rod touches it.
 
-The status lines under the buttons show the link (age of the last status from
-the robot), whether the arm is started, its path (with the followed target's
-number) and wall, and the last command's outcome ("not started": START first; "rc stop": the RC switch
-says stop; "no leader arm data": the robot hears no leader frames). With
---leader-port, the leader arm's angles are streamed to the robot all the time
-(~30 Hz; the robot uses them only in teleop), and the third line shows them. The
-last two (orange): rod_servo's last "disagree:" line, for 3 s -- why the wall from
-the tags and the wall from the depth didn't match in a frame (that frame is not used;
-15 in a row and the wall is dropped and re-acquired).
+The status line under the buttons shows where the robot is with its target, one of:
+  TARGET SELECTED #n   a target is picked (the arm holds, backs out or waits to retry)
+  PLANNING #n          planning the contact, moving to it, or going straight in
+  CONTACT HOLD #n  x s the rod is at the contact: how long it has held there
+and nothing without a target (or without status from the robot). With --leader-port,
+the leader arm's angles are streamed to the robot all the time (~30 Hz; the robot
+uses them only in teleop).
 """
 
 import argparse
@@ -78,8 +76,8 @@ LINK = "udp:192.168.144.20:5005"
 LEADER_PORT = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B7A001385-if00"
 UI_W = 1280          # bar layout width in px; scaled to the video's width
 BTN_H, BTN_PAD = 44, 10   # button row: button height, padding around and between buttons
-LINE_H = 26          # status text line height
-BAR_H = BTN_H + 2 * BTN_PAD + 6 * LINE_H + 6   # buttons + 4 status lines + 2 for the disagree line
+STATUS_H = 50        # the status line's height
+BAR_H = BTN_H + 2 * BTN_PAD + STATUS_H + 10   # buttons + the status line
 LINK_STALE_S = 2.0   # status older than this: show the link as lost
 VIDEO_STALE_S = 1.0  # newest video frame older than this: show it as stale
 # What the camera sees ahead this close to the arm's base (m; rod_servo's ahead_m, from the
@@ -238,25 +236,6 @@ def _alert_banner(img, alert):
     return _banner(img, ["CAN'T PLAN  " + alert.split(" -- ")[0]] + alert.split(" -- ")[1:], 0, (59, 59, 208))
 
 
-def _wrap(s, width, scale, thick, lines):
-    """s split at spaces into at most `lines` lines of at most width px (the last one cut with "...")."""
-    out, cur = [], ""
-    for word in s.split():
-        t = f"{cur} {word}".strip()
-        if cur and cv2.getTextSize(t, cv2.FONT_HERSHEY_SIMPLEX, scale, thick)[0][0] > width:
-            out.append(cur)
-            cur = word
-        else:
-            cur = t
-    out.append(cur)
-    if len(out) > lines:
-        last = " ".join(out[lines - 1:])
-        while last and cv2.getTextSize(last + "...", cv2.FONT_HERSHEY_SIMPLEX, scale, thick)[0][0] > width:
-            last = last[:-1]
-        out = out[:lines - 1] + [last + "..."]
-    return out
-
-
 def _text(img, s, org, color, scale=0.55, thick=1):
     # The black outline is the same text shifted around, not a thicker stroke: OpenCV 5
     # draws thickness >= 2 in a wider bold face, so the two would drift apart.
@@ -267,25 +246,6 @@ def _text(img, s, org, color, scale=0.55, thick=1):
                 cv2.putText(img, s, (org[0] + dx, org[1] + dy), cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), thick,
                             cv2.LINE_AA)
     cv2.putText(img, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color, thick, cv2.LINE_AA)
-
-
-def _hover_line(hv):
-    """(text, color) of the drone hover's status line, from rod_servo's status "hover"."""
-    if hv is None:
-        return "drone hover: not available (rod_servo --hover-port 0, or no link)", (160, 160, 160)
-    if hv.get("engage"):
-        e = hv.get("err_mm") or [None] * 3
-        f = lambda x: "--" if x is None else f"{x:+.0f}"   # noqa: E731
-        s = (f"HOVER tag #{hv.get('tag')}: {hv.get('state', '?')} (PX4 {hv.get('px4')})" if hv.get("controller")
-             else f"HOVER tag #{hv.get('tag')}: waiting for wall_hover")
-        if hv.get("d") is not None and hv.get("d_ref") is not None:
-            s += f"  |  d {hv['d']:.3f} -> {hv['d_ref']:.3f} m  |  err mm: depth {f(e[0])}  x {f(e[1])}  y {f(e[2])}"
-        if hv.get("note"):
-            s += f"  |  {hv['note']}"
-        return s, (255, 255, 0)
-    if hv.get("ended"):
-        return f"drone hover: ended -- {hv['ended']}", (0, 165, 255)
-    return ("drone hover: off" + ("" if hv.get("controller") else " (wall_hover not running)")), (160, 160, 160)
 
 
 def _draw_buttons(bar, buttons, k, pressed=None):
@@ -358,8 +318,9 @@ def main():
     # on the video; last: (seq, label) of the last command; buttons: this frame's, with
     # their rects; bar_y: top of the bar in the window; pressed: (label, t) of the last
     # button clicked; quit: the QUIT button was clicked; stale: the video is stale (clicks
-    # on it are not sent)
-    ui = dict(size=None, click=None, last=None, buttons=[], bar_y=None, pressed=None, quit=False, stale=False)
+    # on it are not sent); contact: (target, t) since the robot reports it at that target's contact
+    ui = dict(size=None, click=None, last=None, buttons=[], bar_y=None, pressed=None, quit=False, stale=False,
+              contact=None)
 
     def send(op, label, **fields):
         seq = link.send(op, **fields)
@@ -465,50 +426,20 @@ def main():
             _draw_buttons(bar, buttons, k, pressed)
             ui["buttons"], ui["bar_y"] = buttons, frame.shape[0]
 
-            # --- status lines
-            y0, scale, thick = round((BTN_H + 2 * BTN_PAD) * k), 0.55 * k, max(1, round(k))
-
-            def line(i, s, color):
-                _text(bar, s, (round(10 * k), y0 + round((i * LINE_H + 18) * k)), color, scale, thick)
-
-            if age is None:
-                line1, color1 = f"link: no status from {args.link} yet", (0, 0, 255)
-            elif age > LINK_STALE_S:
-                line1, color1 = f"link: LOST (last status {age:.1f} s ago)", (0, 0, 255)
-            else:  # the followed target's number is in the path
-                arm = ("RC STOP" if status.get("rc") == "stop" else
-                       f"TELEOP ({status.get('teleop')}, max err {status.get('teleop_err')} deg)"
-                       if status.get("mode") == "teleop" else
-                       "STARTED" if status.get("started") else "STOPPED (START to start)")
-                line1 = (f"link: ok  |  ARM: {arm}  |  path: {status.get('plan')}  |  "
-                         f"wall: {'yes' if status.get('wall') else 'no'}"
-                         + ("" if status.get("ahead_m") is None else "  |  ahead: no depth" if status["ahead_m"] <= 0
-                            else f"  |  ahead: {status['ahead_m']:.2f} m"))
-                color1 = ((0, 0, 255) if status.get("rc") == "stop" else
-                          (255, 255, 0) if status.get("mode") == "teleop" else
-                          (0, 255, 0) if status.get("started") else (0, 165, 255))
-            line(0, line1, color1)
-            if ui["last"] is not None:
-                seq, label = ui["last"]
-                result = link.results.get(seq, "sent..." if seq in link.pending() else "?")
-                last = f"last: {label}" if seq is None else f"last: {label} -> {result}"
+            # --- the target's status: one line under the buttons
+            if sel is not None and st.get("reached"):
+                if ui["contact"] is None or ui["contact"][0] != sel:
+                    ui["contact"] = (sel, now)
+                line = f"CONTACT HOLD  #{sel}  {now - ui['contact'][1]:.1f} s", (0, 255, 0)
             else:
-                last = "START, then click any point on the board to follow it (near a circle: the circle)"
-            line(1, last, (255, 255, 255))
-            if streamer is None:
-                line3, color3 = "leader arm: none (--leader-port for teleop)", (160, 160, 160)
-            elif streamer.error is not None or streamer.t is None or now - streamer.t > 0.5:
-                line3, color3 = f"leader arm: NOT READING ({streamer.error or 'no reading yet'})", (0, 0, 255)
-            else:
-                line3 = (f"leader arm: {streamer.rate:.0f} Hz  "
-                         + "  ".join(f"{x:+.0f}" for x in streamer.q))
-                color3 = (255, 255, 0) if status and status.get("mode") == "teleop" else (255, 255, 255)
-            line(2, line3, color3)
-            line(3, *_hover_line(hv if st else None))
-            note = st.get("disagree")
-            if note:
-                for i, s in enumerate(_wrap("DISAGREE  " + note, bar.shape[1] - round(20 * k), scale, thick, 2)):
-                    line(4 + i, s, (0, 165, 255))
+                ui["contact"] = None
+                line = (None if sel is None else
+                        (f"PLANNING  #{sel}", (0, 255, 255))
+                        if str(st.get("plan")).startswith(("planning", "transit", "contact")) else
+                        (f"TARGET SELECTED  #{sel}", (255, 255, 0)))
+            if line is not None:
+                _text(bar, line[0], (round(14 * k), round((BTN_H + 2 * BTN_PAD + STATUS_H - 12) * k)), line[1],
+                      1.1 * k, max(1, round(2 * k)))
             if panel is not None:
                 bar = np.hstack([bar, np.vstack([panel, np.zeros((bar_h - panel.shape[0],) + panel.shape[1:],
                                                                   np.uint8)])])
