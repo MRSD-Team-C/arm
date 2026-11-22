@@ -527,6 +527,27 @@ class Vehicle:
         self.conn.close()
 
 
+class _StillVehicle:
+    """--mavlink none (only with --dry-run): no PX4 at all -- a vehicle standing still at the
+    origin, level, facing north. The printed offsets are then the camera-derived commands
+    alone, in the body frame (forward = where the camera looks)."""
+
+    mode, armed, in_air = "POSCTL", True, True
+
+    def ok(self):
+        return True
+
+    def pos_at(self, t):
+        return np.zeros(3)
+
+    def state(self):
+        return dict(pos=np.zeros(3), att=(0.0, 0.0, 0.0), mode=self.mode, armed=True, in_air=True,
+                    pos_at=self.pos_at)
+
+    def close(self):
+        pass
+
+
 # ------------------------------------------------------------ main
 
 
@@ -540,7 +561,23 @@ def run(args):
     signal.signal(signal.SIGHUP, _interrupt)
     params = HoverParams(**{k: getattr(args, k) for k in asdict(HoverParams()) if hasattr(args, k)})
     ctl = HoverController(params, exit_mode=args.exit_mode)
-    veh = Vehicle(args.mavlink, args.baud, source_component=args.compid)
+    dry = args.dry_run
+    if args.mavlink.lower() == "none":
+        if not dry:
+            raise SystemExit("--mavlink none needs --dry-run")
+        veh = _StillVehicle()
+    else:
+        veh = Vehicle(args.mavlink, args.baud, source_component=args.compid)
+    # --dry-run: nothing is ever sent to PX4 (no setpoints, no mode requests; only the reader's heartbeat
+    # and message-rate requests). The controller is told what it would see if PX4 obeyed: armed, flying,
+    # Position before the click, OFFBOARD once it asks for it, the exit mode when it hands back.
+    fake = dict(mode=None)
+
+    def vstate():
+        vs = veh.state()
+        if vs is None or not dry:
+            return vs
+        return dict(vs, armed=True, in_air=True, mode=fake["mode"] or "POSCTL")
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(("127.0.0.1", args.port))
     sock.settimeout(0.05)
@@ -558,7 +595,7 @@ def run(args):
         while not stop.is_set():
             with lock:
                 sp, want, mode = ctl.setpoint, ctl.want_mode, veh.mode
-            if sp is not None and veh.ok():
+            if sp is not None and veh.ok() and not dry:
                 veh.send_setpoint(*sp)
                 if want is not None and want != mode and time.monotonic() - t_mode > 0.5:
                     veh.request_mode(want)
@@ -568,7 +605,13 @@ def run(args):
     threading.Thread(target=stream, daemon=True).start()
     print(f"wall_hover: PX4 on {args.mavlink}, measurements on 127.0.0.1:{args.port}; "
           f"hold {params.distance_m:.2f} m from the wall")
+    if dry:
+        print("DRY RUN: nothing is sent to PX4 (no OFFBOARD, no setpoints); the commands are printed.\n"
+              "  The drone doesn't follow them, so the errors don't shrink: the P term shows the direction,\n"
+              f"  the I term keeps growing up to --i-max-m, each axis clamps at --max-step-m ({params.max_step_m} m).\n"
+              "  cmd = setpoint - current position: F/R/D in the body frame (forward = the camera's view).")
     peer, t_status, t_print = None, 0.0, 0.0
+    dry_period = 1.0 / max(args.print_hz, 0.1)
     try:
         while True:
             meas = None
@@ -581,9 +624,23 @@ def run(args):
                 print(f"bad datagram: {e!r}")
             now = time.time()
             with lock:
-                ctl.update(now, meas, veh.state())
+                vs = vstate()
+                ctl.update(now, meas, vs)
+                if dry:   # PX4 "obeys" at once
+                    if ctl.want_mode is not None and ctl.want_mode != fake["mode"]:
+                        print(f"DRY RUN: would ask PX4 for {ctl.want_mode} (not sent)", flush=True)
+                        fake["mode"] = ctl.want_mode
+                    if ctl.state == "off":
+                        fake["mode"] = None
                 st = ctl.status()
             st.update(px4=veh.mode if veh.ok() else None, armed=veh.armed)
+            cmd_b = cmd_n = None
+            if dry and ctl.setpoint is not None and vs is not None:
+                cmd_n = ctl.setpoint[0] - np.asarray(vs["pos"], dtype=float)
+                cmd_b = rot_ned_body(*vs["att"]).T @ cmd_n
+                st["px4"] = f"{st['px4']} DRY"
+                st["note"] = (f"DRY cmd F {cmd_b[0] * 1e3:+.0f} R {cmd_b[1] * 1e3:+.0f} D {cmd_b[2] * 1e3:+.0f} mm"
+                              + (f"; {st['note']}" if st["note"] else ""))
             if peer is not None and (meas is not None or now - t_status > 0.2):
                 try:
                     sock.sendto(json.dumps(st).encode(), peer)
@@ -593,10 +650,25 @@ def run(args):
             if log is not None and meas is not None:
                 sp = ctl.setpoint
                 vs = veh.state()
-                log.write(json.dumps(dict(t=round(now, 3), **st, meas_t=meas.get("t"),
+                log.write(json.dumps(dict(t=round(now, 3), **st, meas_t=meas.get("t"), dry=dry,
                                           sp=None if sp is None else [round(float(x), 4) for x in sp[0]],
-                                          pos=None if vs is None else [round(float(x), 4) for x in vs["pos"]])) + "\n")
-            if now - t_print > 1.0 and ctl.state != "off":
+                                          pos=None if vs is None else [round(float(x), 4) for x in vs["pos"]],
+                                          cmd_frd=None if cmd_b is None else [round(float(x), 4) for x in cmd_b]))
+                          + "\n")
+            if dry and now - t_print > dry_period and ctl.state != "off":
+                t_print = now
+                e = st["err_mm"] or [None] * 3
+                fmt = lambda x: "  --" if x is None else f"{x:+6.1f}"   # noqa: E731
+                fmt_m = lambda x: "  -- " if x is None else f"{x:.3f}"   # noqa: E731
+                line = (f"[DRY {ctl.state:9s} PX4 {veh.mode if veh.ok() else None}] "
+                        f"d {fmt_m(st['d'])} -> {fmt_m(st['d_ref'])} m | "
+                        f"err mm depth {fmt(e[0])} x {fmt(e[1])} y {fmt(e[2])}")
+                if cmd_b is not None:
+                    line += (f" | cmd mm F {cmd_b[0] * 1e3:+6.1f} R {cmd_b[1] * 1e3:+6.1f} D {cmd_b[2] * 1e3:+6.1f}"
+                             f" (NED {cmd_n[0] * 1e3:+.0f} {cmd_n[1] * 1e3:+.0f} {cmd_n[2] * 1e3:+.0f}"
+                             f", yaw {math.degrees(ctl.setpoint[1]):.1f} deg)")
+                print(line + (f"  [{ctl.note}]" if ctl.note else ""), flush=True)
+            elif not dry and now - t_print > 1.0 and ctl.state != "off":
                 t_print = now
                 e = st["err_mm"] or [None] * 3
                 fmt = lambda x: "  --" if x is None else f"{x:+5.1f}"   # noqa: E731
@@ -612,7 +684,9 @@ def run(args):
         t_end = time.time() + 3.0
         while ctl.state == "exiting" and time.time() < t_end:
             with lock:
-                ctl.update(time.time(), None, veh.state())
+                if dry and ctl.want_mode is not None:
+                    fake["mode"] = ctl.want_mode
+                ctl.update(time.time(), None, vstate())
             time.sleep(0.05)
         stop.set()
         veh.close()
@@ -787,6 +861,10 @@ def main():
     for name, val in asdict(HoverParams()).items():
         g.add_argument("--" + name.replace("_", "-"), dest=name, type=float, default=val)
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="send PX4 nothing (no OFFBOARD, no setpoints): print the commands it would send. "
+                         "PX4 is only read (position, attitude); --mavlink none: no PX4 at all")
+    ap.add_argument("--print-hz", type=float, default=5.0, help="--dry-run: command lines per second")
     args = ap.parse_args()
     if args.self_test:
         raise SystemExit(0 if _self_test() else 1)
