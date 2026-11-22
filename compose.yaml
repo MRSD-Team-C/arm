@@ -46,7 +46,7 @@ services:
               --display, none, --plan-log, logs]
 
   # The drone's wall hover (real.wall_hover): HOVER in the ground station puts PX4 in Offboard and holds
-  # the arm camera 0.35 m off the wall, on the tag nearest the image centre at the click; rod_servo (the
+  # the arm camera 0.5 m off the wall, on the tag nearest the image centre at the click; rod_servo (the
   # servo service) sends it the measurements on localhost. Needs a MAVLink link to the Cube of its own --
   # never the VIO FTDI cable (it refuses it): HOVER_MAVLINK_URL, e.g. a serial device or udpin:... from
   # mavlink-router. Never auto-started; start it after the servo:

@@ -2,7 +2,7 @@
 from two PID loops on the Jetson.
 
   depth   forward / back: the camera's perpendicular distance to the wall plane fit
-          to the D435 depth (rod_servo's WallTracker), held at --distance-m (0.35 m).
+          to the D435 depth (rod_servo's WallTracker), held at --distance-m (0.5 m).
           From wherever it is when HOVER is clicked, the reference moves there
           slowly (--approach-speed).
   tag     left / right and up / down: the board point under the tag nearest the
@@ -30,16 +30,25 @@ Engage: HOVER -> stream the current position for --lead-s, request OFFBOARD
 OFFBOARD. A pilot who switches modes or moves the sticks takes over: this process
 then stops commanding (it never fights for OFFBOARD).
 
+Measurements: every field must be finite and plausible (clean_measurement), else it counts as
+missing; the tag point must lie on the depth wall (--plane-tol-m) and its error be believable
+(--max-err-m); a jump bigger than --jump-gate-m in one frame is held through unless it persists
+--jump-frames frames. An axis whose measurement is missing is held where the vehicle was when it
+went missing (not at the last setpoint, which carries the last command).
+
 Failsafes:
-  tag not seen                      left / right / up / down held where they are (depth goes on)
+  tag not seen                      left / right / up / down held where the vehicle is (depth goes on)
   tag not seen > --lost-exit-s       exit to --exit-mode
-  no wall plane                     depth held (tag goes on)
+  no wall plane                     depth held where the vehicle is (tag goes on)
   closer than --too-close-m          back off along the wall normal at --backoff-speed
   depth gone while closer than --near-m (the D435 sees nothing closer than ~0.2 m)
                                      back off blind along the last normal, up to
                                      --backoff-max-m; still nothing: exit
-  rod_servo silent > --hold-s / --lost-exit-s   hold everything / exit
-  no word from PX4 > 1 s             stop sending (PX4's own Offboard-loss failsafe)
+  rod_servo silent > --meas-gap-s / --lost-exit-s   hold where the vehicle is / exit
+  PX4's state not current           stop sending (PX4's own Offboard-loss failsafe); after
+    (heartbeat > 3 s, position or      --px4-lost-s give up
+    attitude > 0.5 s old)
+  main loop stalled > --watchdog-s   stop sending (PX4's own Offboard-loss failsafe)
 The ground station's link going down makes rod_servo end the session (exit).
 
     conda activate lerobot
@@ -78,8 +87,8 @@ R_BODY_CAM_FORWARD = np.array([[0.0, 0.0, 1.0],
 
 @dataclass
 class HoverParams:
-    distance_m: float = 0.35          # camera -> wall plane, held
-    approach_speed: float = 0.05      # m/s: the depth reference moves from the click's distance to distance_m
+    distance_m: float = 0.50          # camera -> wall plane, held
+    approach_speed: float = 0.03      # m/s: the depth reference moves from the click's distance to distance_m
     depth_kp: float = 1.0             # PID on the wall-normal error (m -> m of displacement): 1.0 = as stiff
     #                                   as PX4's own position hold (MPC_XY_P), which it replaces
     depth_ki: float = 0.2             # 1/s
@@ -87,22 +96,26 @@ class HoverParams:
     tag_kp: float = 1.0               # PID on the in-plane tag error
     tag_ki: float = 0.2
     tag_kd: float = 0.5
-    i_max_m: float = 0.10             # integrator clamp (m of displacement)
+    i_max_m: float = 0.05             # integrator clamp (m of displacement)
     i_zone_m: float = 0.05            # integrate only while the error is this small: not through transients
-    max_step_m: float = 0.15          # displacement clamp per axis (PX4 flies at ~MPC_XY_P * this, m/s)
+    max_step_m: float = 0.08          # displacement clamp per axis (PX4 flies at ~MPC_XY_P * this, m/s)
     deadband_m: float = 0.003         # errors smaller than this count as 0 (depth / tag noise)
     d_filter_s: float = 0.1           # derivative low-pass
     hold_s: float = 0.5
     lost_exit_s: float = 3.0
     too_close_m: float = 0.25
     near_m: float = 0.30
-    backoff_speed: float = 0.10
+    backoff_speed: float = 0.08
     backoff_max_m: float = 0.30
     jump_gate_m: float = 0.05         # a tag point / distance this far from the last one in one frame: an
-    jump_frames: float = 5            #   outlier, held through -- unless it stays there this many frames
-    max_sp_speed: float = 0.30        # m/s: the setpoint never moves faster (a bad frame can't throw it)
+    jump_frames: float = 10           #   outlier, held through -- unless it stays there this many frames
+    max_sp_speed: float = 0.15        # m/s: the setpoint never moves faster (a bad frame can't throw it)
     lead_s: float = 1.0               # setpoints streamed before asking for OFFBOARD
     mode_timeout_s: float = 3.0       # OFFBOARD (or the exit mode) not confirmed in this long: give up
+    meas_gap_s: float = 0.25          # rod_servo silent this long: hold the vehicle where it is now
+    max_err_m: float = 0.30           # a tag error bigger than this is not believed: held instead
+    plane_tol_m: float = 0.05         # tag point this far off the depth wall: the frame is inconsistent, held
+    px4_lost_s: float = 2.0           # no usable PX4 state this long while engaged: give up (PX4's failsafe)
 
 
 class Pid:
@@ -141,8 +154,58 @@ def _deadband(e, db):
     return 0.0 if abs(e) < db else e - math.copysign(db, e)
 
 
-def _vec(v):
-    return None if v is None else np.asarray(v, dtype=float)
+def _finite(x):
+    """x as a finite float, or None (NaN, inf, not a number)."""
+    try:
+        x = float(x)
+    except (TypeError, ValueError):
+        return None
+    return x if math.isfinite(x) else None
+
+
+def _finite_vec(v):
+    """v as a finite 3-vector, or None."""
+    try:
+        a = np.asarray(v, dtype=float)
+    except (TypeError, ValueError):
+        return None
+    return a if a.shape == (3,) and bool(np.all(np.isfinite(a))) else None
+
+
+def clean_measurement(meas):
+    """rod_servo's datagram with every field that isn't a finite, plausible value set to None
+    (so it counts as missing, and the axis it drives is held): returns (clean copy, rejected
+    field names). Points are in the camera frame (z forward), so they must be ahead of it;
+    the wall normal must point back at the camera; distances 5 cm .. 5 m."""
+    m = dict(meas)
+    bad = []
+    for k in ("tag_cam", "ref_cam"):
+        if m.get(k) is not None:
+            v = _finite_vec(m[k])
+            if v is None or not 0.05 < v[2] < 5.0:
+                bad.append(k)
+                v = None
+            m[k] = v
+    if m.get("n_cam") is not None:
+        v = _finite_vec(m["n_cam"])
+        nn = float(np.linalg.norm(v)) if v is not None else 0.0
+        if v is None or not 0.5 < nn < 2.0 or v[2] / nn > -0.3:   # toward the camera: -z, within ~72 deg
+            bad.append("n_cam")
+            m["n_cam"] = None
+        else:
+            m["n_cam"] = v / nn
+    if m.get("d") is not None:
+        d = _finite(m["d"])
+        if d is None or not 0.05 < d < 5.0:
+            bad.append("d")
+            d = None
+        m["d"] = d
+    ahead = _finite(m.get("ahead", 0.0))
+    m["ahead"] = ahead if ahead is not None and ahead >= 0.0 else 0.0
+    if m.get("t") is not None and _finite(m["t"]) is None:
+        bad.append("t")
+        m["t"] = None
+    return m, bad
 
 
 class HoverController:
@@ -178,6 +241,12 @@ class HoverController:
         self.err = None               # (depth, in-plane 1, in-plane 2) errors of the last update, m
         self.d = None
         self.pilot_took_over = False
+        # "hold here": where an axis is held since its measurement went missing (the vehicle's position
+        # at that moment, not the last setpoint -- which may be up to max_step_m further on)
+        self.anchor_n = self.anchor_t = None
+        self.held_all = False         # rod_servo silent: the whole setpoint re-anchored at the vehicle
+        self.t_veh = None             # last time PX4's state was usable
+        self.n_bad = 0                # measurements with rejected (non-finite / implausible) fields
 
     # --- helpers
 
@@ -212,6 +281,11 @@ class HoverController:
         """meas: rod_servo's datagram (dict) or None; veh: dict(pos (ned), att (roll, pitch, yaw),
         mode (str or None), armed, in_air, pos_at(t) -> ned position at time t) or None (no word)."""
         if meas is not None:
+            meas, bad = clean_measurement(meas)
+            if bad:
+                self.n_bad += 1
+                if self.n_bad == 1 or self.n_bad % 100 == 0:
+                    self.log(f"hover: rejected non-finite / implausible {', '.join(bad)} ({self.n_bad} so far)")
             self.t_meas = now
         engage = meas is not None and meas.get("engage") and meas.get("session") is not None
         session = meas.get("session") if meas is not None else self.session
@@ -232,7 +306,14 @@ class HoverController:
         if meas is not None and meas.get("d") is not None:
             self.d = meas["d"]
         if veh is None:
+            # no usable PX4 state (link down, or position / attitude stale): nothing is streamed meanwhile
+            # (Vehicle.ok), so PX4's own Offboard-loss failsafe takes the vehicle; give up after a while
+            if self.t_veh is not None and now - self.t_veh > self.p.px4_lost_s:
+                self._set("off", now, f"no usable state from PX4 for {self.p.px4_lost_s:.0f} s "
+                                      "(PX4's Offboard-loss failsafe flies)")
+                self.setpoint, self.want_mode = None, None
             return
+        self.t_veh = now
 
         # --- mode handshake
         if self.state == "lead":
@@ -272,11 +353,28 @@ class HoverController:
             self._exit(now, f"tag not seen for {self.p.lost_exit_s:.0f} s")
             return
         if meas is None:
-            return   # nothing new: the setpoint stays (PX4 holds there)
+            # rod_servo silent: past meas_gap_s, hold the vehicle where it is now -- not at the last
+            # setpoint, which carries the last command (up to max_step_m on, maybe toward the wall)
+            if now - self.t_meas > self.p.meas_gap_s and not self.held_all:
+                self._hold_here(veh)
+                self._note(["no measurements: holding position"])
+            return
+        if self.held_all:   # measurements back: start the loops over from here
+            self.held_all = False
+            for pid in [self.pid_n] + self.pid_t:
+                pid.reset()
+            self.t_ctl = None
         # the loops' time step: since the last measurement they ran on (update() also runs between them)
         dt_ctl = 0.0 if self.t_ctl is None else min(max(now - self.t_ctl, 0.0), 0.2)
         self.t_ctl = now
         self._control(now, dt_ctl, meas, veh)
+
+    def _hold_here(self, veh):
+        """Re-anchor the whole setpoint at the vehicle's current position (PX4 stops there)."""
+        pos = np.asarray(veh["pos"], dtype=float)
+        self.setpoint = (pos.copy(), self.yaw)
+        self.anchor_n = self.anchor_t = pos.copy()
+        self.held_all = True
 
     def _can_start(self, meas, veh):
         if not veh.get("armed") or not veh.get("in_air"):
@@ -294,6 +392,9 @@ class HoverController:
         self.setpoint = (np.asarray(veh["pos"], dtype=float), self.yaw)
         self.t_tag = self.t_wall = now
         self.backoff, self.err, self.d, self.note = 0.0, None, meas.get("d"), ""
+        self.anchor_n = self.anchor_t = None
+        self.held_all = False
+        self.t_veh = now
         self._set("lead", now, "")
         self.reason = ""
         self.log(f"hover: session {self.session}: holding tag #{meas.get('tag_id')}, "
@@ -307,32 +408,51 @@ class HoverController:
         self.t_ctl = None
         self.tag_last = self.d_last = None
         self.tag_jumps = self.d_jumps = 0
+        self.anchor_n = self.anchor_t = None
+        self.held_all = False
 
     def _control(self, now, dt, meas, veh):
         p = self.p
-        t_frame = meas.get("t", now)
+        t_frame = meas.get("t") if meas.get("t") is not None else now
         pos = np.asarray(veh["pos_at"](t_frame) if veh.get("pos_at") else veh["pos"], dtype=float)
         r_nb = rot_ned_body(*veh["att"])
         r_nc = r_nb @ self.r_bc
 
-        n_cam, d = _vec(meas.get("n_cam")), meas.get("d")
-        tag, ref = _vec(meas.get("tag_cam")), _vec(meas.get("ref_cam"))
+        # (clean_measurement has made every field finite and plausible, or None)
+        n_cam, d = meas.get("n_cam"), meas.get("d")
+        tag, ref = meas.get("tag_cam"), meas.get("ref_cam")
         wall_ok = n_cam is not None and d is not None
         tag_ok = tag is not None and ref is not None
-        # outliers: a jump in one frame is held through, unless it persists (then it's real)
+        notes = []
+        # consistency: the tag point lies on the wall the depth sees (rod_servo lays the board onto it); off
+        # it, one of the two is wrong and neither is believed this frame
+        if wall_ok and tag_ok:
+            off = abs(float(n_cam @ tag) + d)   # n toward the camera: n . x = -d on the wall
+            if off > p.plane_tol_m:
+                wall_ok = tag_ok = False
+                notes.append(f"tag {off * 1e3:.0f} mm off the depth wall: holding")
+        if tag_ok and np.linalg.norm(tag - ref) > p.max_err_m:
+            tag_ok = False
+            notes.append(f"tag error {np.linalg.norm(tag - ref) * 1e3:.0f} mm: not believed, holding")
+        # outliers: a jump in one frame is held through, unless it persists (then it's real, and that
+        # axis' loop starts over from it: no derivative kick from the jump)
         if tag_ok and self.tag_last is not None and np.linalg.norm(tag - self.tag_last) > p.jump_gate_m:
             self.tag_jumps += 1
             tag_ok = self.tag_jumps >= p.jump_frames
+            if tag_ok:
+                for pid in self.pid_t:
+                    pid.reset()
         if wall_ok and self.d_last is not None and abs(d - self.d_last) > p.jump_gate_m:
             self.d_jumps += 1
             wall_ok = self.d_jumps >= p.jump_frames
+            if wall_ok:
+                self.pid_n.reset()
         if tag_ok:
             self.tag_last, self.tag_jumps = tag, 0
         if wall_ok:
             self.d_last, self.d_jumps = d, 0
         if wall_ok:
             self.t_wall, self.d = now, d
-            n_cam = n_cam / np.linalg.norm(n_cam)
             self.n_ned = r_nc @ n_cam
         if tag_ok:
             self.t_tag = now
@@ -357,7 +477,6 @@ class HoverController:
 
         # the PIDs' outputs: a displacement of the camera (camera frame)
         disp_c = np.zeros(3)
-        notes = []
         e_n = e1 = e2 = None
         if wall_ok:
             if self.backoff > 0.0:   # back from a blind back-off: approach again slowly, from here
@@ -380,6 +499,7 @@ class HoverController:
             stepm = p.backoff_speed * dt
             self.backoff += stepm
             self.pid_n.reset()   # what it integrated before is moot: start over when the depth is back
+            self.anchor_n = None
             self.setpoint = (sp_prev + stepm * self.n_ned, self.yaw)
             self.err = (None, None, None)
             self._note(["depth lost up close: backing off blind"])
@@ -394,20 +514,37 @@ class HoverController:
             notes.append("tag not seen: holding left / right / up / down")
         self.err = (e_n, e1, e2)
 
-        # the setpoint: from the vehicle's position on the axes being controlled; an axis without
-        # its measurement this frame keeps the previous setpoint's (PX4 holds it there)
+        # the setpoint: from the vehicle's position on the axes being controlled; an axis without its
+        # measurement this frame is held where the vehicle was when it went missing ("hold here")
         n_w = self.n_ned if self.n_ned is not None else r_nb[:, 0]
         P_n = np.outer(n_w, n_w)
+        P_t = np.eye(3) - P_n
+        if wall_ok:
+            self.anchor_n = None
+        elif self.anchor_n is None:
+            self.anchor_n = pos.copy()
+        if tag_ok:
+            self.anchor_t = None
+        elif self.anchor_t is None:
+            self.anchor_t = pos.copy()
         base = pos.copy()
         if not wall_ok:
-            base = P_n @ sp_prev + (np.eye(3) - P_n) @ base
+            base = P_n @ self.anchor_n + P_t @ base
         if not tag_ok:
-            base = (np.eye(3) - P_n) @ sp_prev + P_n @ base
-        sp = base + r_nc @ disp_c
-        step = sp - sp_prev   # rate limit: a bad frame can't throw the setpoint
+            base = P_t @ self.anchor_t + P_n @ base
+        sp_cmd = base + r_nc @ disp_c
+        # rate limit what the measurements drive (a bad frame can't throw the setpoint); a held axis goes
+        # straight to its anchor (the vehicle's own position: no motion is commanded)
+        ctrl = (P_n if wall_ok else 0.0) + (P_t if tag_ok else 0.0)
+        step = sp_cmd - sp_prev
+        step_c = ctrl @ step if wall_ok or tag_ok else np.zeros(3)
         lim = p.max_sp_speed * max(dt, 0.02)
-        if np.linalg.norm(step) > lim:
-            sp = sp_prev + step * (lim / np.linalg.norm(step))
+        if np.linalg.norm(step_c) > lim:
+            step_c = step_c * (lim / np.linalg.norm(step_c))
+        sp = sp_prev + step_c + (step - (ctrl @ step if wall_ok or tag_ok else np.zeros(3)))
+        if not np.all(np.isfinite(sp)):   # never streamed (clean_measurement should make this impossible)
+            sp = pos.copy()
+            notes.append("non-finite setpoint: holding position")
         self.setpoint = (sp, self.yaw)
         self._note(notes)
 
@@ -447,7 +584,10 @@ class Vehicle:
         self.in_air = False
         self.att = None
         self.hist = deque(maxlen=200)  # (time, ned) LOCAL_POSITION_NED, newest last
-        self.t_heard = -math.inf
+        # last arrival (time.monotonic) of: a HEARTBEAT, any message, the position, the attitude -- all from
+        # the autopilot. ok() needs all of them fresh: a link that still carries heartbeats but no position
+        # (or an old one) must not be flown on
+        self.t_heard = self.t_rx = self.t_pos = self.t_att = -math.inf
         self._lock = threading.Lock()
         self._stop = threading.Event()
         threading.Thread(target=self._run, daemon=True).start()
@@ -470,8 +610,13 @@ class Vehicle:
 
     def _handle(self, m):
         t = m.get_type()
+        if t == "BAD_DATA" or m.get_srcComponent() != self.mav.MAV_COMP_ID_AUTOPILOT1:
+            return   # only the autopilot's own messages count (not the VIO bridge's, not a GCS's)
+        if self.target is not None and m.get_srcSystem() != self.target[0]:
+            return
+        self.t_rx = time.monotonic()
         if t == "HEARTBEAT":
-            if m.get_srcComponent() != self.mav.MAV_COMP_ID_AUTOPILOT1 or m.type == self.mav.MAV_TYPE_GCS:
+            if m.type == self.mav.MAV_TYPE_GCS:
                 return
             first = self.target is None or time.monotonic() - self.t_heard > 2.0
             self.target = (m.get_srcSystem(), m.get_srcComponent())
@@ -486,17 +631,30 @@ class Vehicle:
                     self.conn.mav.command_long_send(*self.target, self.mav.MAV_CMD_SET_MESSAGE_INTERVAL, 0,
                                                     msg_id, 1e6 / hz, 0, 0, 0, 0, 0)
         elif t == "LOCAL_POSITION_NED":
-            with self._lock:
-                self.hist.append((time.time(), np.array([m.x, m.y, m.z])))
+            p = np.array([m.x, m.y, m.z], dtype=float)
+            if np.all(np.isfinite(p)):
+                with self._lock:
+                    self.hist.append((time.time(), p))
+                self.t_pos = time.monotonic()
         elif t == "ATTITUDE":
-            self.att = (m.roll, m.pitch, m.yaw)
+            if all(math.isfinite(v) for v in (m.roll, m.pitch, m.yaw)):
+                self.att = (m.roll, m.pitch, m.yaw)
+                self.t_att = time.monotonic()
         elif t == "EXTENDED_SYS_STATE":
             self.in_air = m.landed_state == self.mav.MAV_LANDED_STATE_IN_AIR
         elif t == "STATUSTEXT":
             print(f"PX4: {m.text}")
 
+    HEARTBEAT_TIMEOUT_S = 3.0   # PX4 sends one a second: allow two to go missing
+    DATA_TIMEOUT_S = 0.5        # position / attitude (requested at 50 Hz) older than this: not usable
+
     def ok(self):
-        return self.target is not None and time.monotonic() - self.t_heard < 1.0 and self.hist and self.att
+        """PX4 is there and its position and attitude are current. Not ok: nothing is streamed (PX4's
+        Offboard-loss failsafe takes over) and the controller gets no state (it holds, then gives up)."""
+        now = time.monotonic()
+        return (self.target is not None and now - self.t_heard < self.HEARTBEAT_TIMEOUT_S
+                and now - self.t_rx < self.DATA_TIMEOUT_S and now - self.t_pos < self.DATA_TIMEOUT_S
+                and now - self.t_att < self.DATA_TIMEOUT_S and bool(self.hist) and self.att is not None)
 
     def pos_at(self, t):
         """Local NED position at time t (time.time()), from the history: the nearest sample."""
@@ -588,14 +746,27 @@ def run(args):
         print(f"log: {log.name}")
     stop = threading.Event()
     lock = threading.Lock()
+    alive = dict(t=time.monotonic())   # the main loop's watchdog: it runs every <= 50 ms (socket timeout)
 
     def stream():
-        """Setpoints at --rate, whatever the camera does; mode requests every 0.5 s while wanted."""
+        """Setpoints at --rate, whatever the camera does; mode requests every 0.5 s while wanted.
+        Stops sending (PX4's Offboard-loss failsafe takes over) while PX4's state isn't current
+        (Vehicle.ok), the main loop has stalled (watchdog), or the setpoint isn't finite."""
         t_mode = -math.inf
+        stalled = False
         while not stop.is_set():
             with lock:
                 sp, want, mode = ctl.setpoint, ctl.want_mode, veh.mode
-            if sp is not None and veh.ok() and not dry:
+            late = time.monotonic() - alive["t"]
+            if late > args.watchdog_s:
+                if not stalled:
+                    print(f"wall_hover: main loop stalled ({late:.1f} s): setpoints stopped", flush=True)
+                stalled = True
+            elif stalled:
+                print("wall_hover: main loop running again", flush=True)
+                stalled = False
+            finite = sp is not None and bool(np.all(np.isfinite(sp[0]))) and math.isfinite(sp[1])
+            if finite and not stalled and veh.ok() and not dry:
                 veh.send_setpoint(*sp)
                 if want is not None and want != mode and time.monotonic() - t_mode > 0.5:
                     veh.request_mode(want)
@@ -614,13 +785,17 @@ def run(args):
     dry_period = 1.0 / max(args.print_hz, 0.1)
     try:
         while True:
+            alive["t"] = time.monotonic()
             meas = None
             try:
                 data, peer = sock.recvfrom(65536)
                 meas = json.loads(data)
+                if not isinstance(meas, dict):
+                    raise ValueError(f"not a JSON object: {type(meas).__name__}")
             except socket.timeout:
                 pass
             except (OSError, ValueError) as e:
+                meas = None
                 print(f"bad datagram: {e!r}")
             now = time.time()
             with lock:
@@ -735,9 +910,11 @@ class _SimVehicle:
 
 def _self_test():
     """A vehicle facing a wall (normal along NED -x of the camera's view), a tag point on it,
-    the camera 0.55 m out: HOVER brings it to 0.35 m and onto the reference, through gusts and
-    an estimate that drifts; then the failsafes: tag hidden (hold, then exit), too close (back
-    off), depth gone up close (blind back-off), HOVER off, the pilot taking over."""
+    the camera 15 cm beyond --distance-m: HOVER brings it there and onto the reference, through
+    gusts and an estimate that drifts; then the failsafes: tag hidden (hold, then exit), too close
+    (back off), depth gone up close (blind back-off), garbage measurements, rod_servo silent (hold
+    where it is), a tag off the depth wall, a short tag jump, PX4's state lost, HOVER off, the
+    pilot taking over."""
     rng = np.random.default_rng(0)
     yaw = math.radians(90.0)                      # facing east
     wall_e = 2.9                                   # wall plane: east = 2.9 (NED y)
@@ -745,13 +922,15 @@ def _self_test():
     r_nc = rot_ned_body(0, 0, yaw) @ R_BODY_CAM_FORWARD
     cam_off = np.array([0.0, 0.713, 0.10])         # camera from the body centre (NED, facing east)
 
+    D = HoverParams().distance_m
+
     def run_case(name, script, t_end=40.0, expect=None):
         logs = []
         ctl = HoverController(HoverParams(), log=logs.append)
-        cam0 = np.array([0.03, wall_e - 0.55, -1.38])   # camera 0.55 m out, 3 cm right, 2 cm high
+        cam0 = np.array([0.03, wall_e - (D + 0.15), -1.38])   # camera 15 cm beyond D, 3 cm right, 2 cm high
         veh = _SimVehicle(cam0 - cam_off, yaw, rng)
         ref_cam = None
-        out = dict(errs=[], states=[], logs=logs, ctl=ctl, veh=veh)
+        out = dict(errs=[], states=[], logs=logs, ctl=ctl, veh=veh, sps=[])
         lat = deque()
         t, dt = 0.0, 1 / 50
         k = 0
@@ -765,19 +944,26 @@ def _self_test():
             if k % 2 == 0:   # camera at 25 Hz, 60 ms late
                 p_tag = r_nc.T @ (tag_w - cam) + rng.normal(0, 0.001, 3)
                 d = wall_e - cam[1] + rng.normal(0, 0.001)
-                if ref_cam is None:
-                    ref_cam = r_nc.T @ (tag_w - (np.array([0.0, wall_e - 0.55, -1.40])))   # click pose: on the tag
+                if ref_cam is None:   # click pose: on the tag, D + 0.15 out
+                    ref_cam = r_nc.T @ (tag_w - (np.array([0.0, wall_e - (D + 0.15), -1.40])))
+                if ev.get("tag_shift") is not None:   # a wrong tag point (in the camera frame)
+                    p_tag = p_tag + np.asarray(ev["tag_shift"])
                 m = dict(t=t, engage=ev.get("engage", True), session=ev.get("session", 1), tag_id=19,
                          ref_cam=ref_cam.tolist(), tag_cam=None if ev.get("hide_tag") else p_tag.tolist(),
                          n_cam=None if ev.get("no_depth") or d < 0.2 else (r_nc.T @ np.array([0, -1.0, 0])).tolist(),
                          d=None if ev.get("no_depth") or d < 0.2 else d,
                          ahead=0.0 if ev.get("no_depth") or d < 0.2 else d)
-                lat.append((t + 0.06, m))
+                if ev.get("garbage"):   # NaN / inf / nonsense in every field
+                    m.update(d=float("nan"), n_cam=[0.0, float("inf"), -1.0], tag_cam=[float("nan")] * 3,
+                             ref_cam="x", t=float("nan"), ahead=float("-inf"))
+                if not ev.get("silent"):
+                    lat.append((t + 0.06, m))
             while lat and lat[0][0] <= t:
                 meas = lat.popleft()[1]
             if ev.get("pilot"):
                 veh.mode = "POSCTL"
-            ctl.update(t, meas, veh.state())
+            ctl.update(t, meas, None if ev.get("no_px4") else veh.state())
+            out["sps"].append((t, None if ctl.setpoint is None else ctl.setpoint[0].copy()))
             if ctl.want_mode == "OFFBOARD" and veh.mode != "OFFBOARD" and not ev.get("pilot"):
                 veh.mode = "OFFBOARD"
             elif ctl.want_mode == "POSCTL":
@@ -797,8 +983,8 @@ def _self_test():
         return dict(gust=g, drift=np.array([0.0, 0.005, 0.0]) if 20 < t < 30 else np.zeros(3))
     o = run_case("hold", gusty, 45.0)
     e = np.array([x for x in o["errs"] if x[0] > 15])   # approach done by ~8 s; wind from 15 s
-    d_mean = float(np.mean(e[:, 1] - 0.35))
-    d_rms = float(np.sqrt(np.mean((e[:, 1] - 0.35) ** 2)))
+    d_mean = float(np.mean(e[:, 1] - D))
+    d_rms = float(np.sqrt(np.mean((e[:, 1] - D) ** 2)))
     lat_rms = float(np.sqrt(np.mean(e[:, 2] ** 2 + e[:, 3] ** 2)))
     d0 = [x for x in o["errs"] if x[0] > 3]
     approach_ok = max(abs(np.diff([x[1] for x in d0]))) * 50 < 0.12   # never faster than ~0.1 m/s toward the wall
@@ -816,22 +1002,63 @@ def _self_test():
     checks += [("tag hidden 2 s: still active", s[int(23 * 50)] == "active"),
                ("tag hidden > 3 s: exits to Position", o["ctl"].state == "off" and "tag not seen" in o["ctl"].reason)]
 
-    # 3: pushed too close (gust into the wall), backs off
-    o = run_case("close", lambda t, v: dict(push=np.array([0, 0.25, 0]) if 20 < t < 21.2 else np.zeros(3)), 35.0)
+    # 3: pushed too close (a shove into the wall, to ~0.2 m), backs off
+    t_push = (D - 0.15) / 0.4
+    o = run_case("close", lambda t, v: dict(push=np.array([0, 0.4, 0]) if 20 < t < 20 + t_push else np.zeros(3)),
+                 45.0)
     dmin = min(x[1] for x in o["errs"] if x[0] > 19)
     checks += [("too close: backed off and recovered", any("backing off" in l for l in o["logs"])
-                and abs(o["errs"][-1][1] - 0.35) < 0.01 and o["ctl"].state == "active")]
+                and abs(o["errs"][-1][1] - D) < 0.01 and o["ctl"].state == "active")]
     print(f"  too close: closest {dmin * 1e3:.0f} mm, end {o['errs'][-1][1] * 1e3:.0f} mm")
 
     # 4: depth gone up close: blind back-off, then the depth returns
     # shoved to ~0.27 m, then the depth drops out for 2 s (as if under the D435's minimum range)
-    o = run_case("blind", lambda t, v: dict(no_depth=19.4 < t < 21.4, push=np.array([0, 0.2, 0]) if 18.8 < t < 19.4
-                                                     else np.zeros(3)), 35.0)
-    d_lost = [x[1] for x in o["errs"] if 19.4 < x[0] < 19.5]
+    t_push = (D - 0.22) / 0.4
+    t0b = 19.0 + t_push
+    o = run_case("blind", lambda t, v: dict(no_depth=t0b < t < t0b + 2.0,
+                                            push=np.array([0, 0.4, 0]) if 19.0 < t < t0b else np.zeros(3)), 45.0)
+    d_lost = [x[1] for x in o["errs"] if t0b < x[0] < t0b + 0.1]
     checks += [("depth lost up close: backed off blind and recovered",
                 any("depth lost up close" in l for l in o["logs"]) and o["ctl"].state == "active"
-                and abs(o["errs"][-1][1] - 0.35) < 0.01)]
+                and abs(o["errs"][-1][1] - D) < 0.01)]
     print(f"  depth lost at {np.mean(d_lost) * 1e3:.0f} mm, end {o['errs'][-1][1] * 1e3:.0f} mm")
+
+    def moved(o, t0, t1, axis=None):
+        """How far the camera moved between t0 and t1 (axis: 1 depth, 2 / 3 in-plane; None: all)."""
+        a = next(x for x in o["errs"] if x[0] >= t0)
+        b = next(x for x in o["errs"] if x[0] >= t1)
+        if axis is None:
+            return float(np.linalg.norm(np.subtract(b[1:], a[1:])))
+        return abs(b[axis] - a[axis])
+
+    # 7: garbage (NaN / inf / nonsense) in every field for 2 s: rejected, the vehicle held, nothing non-finite
+    o = run_case("garbage", lambda t, v: dict(garbage=20 < t < 22), 26.0)
+    finite = all(sp is None or np.all(np.isfinite(sp)) for _, sp in o["sps"])
+    checks += [("garbage measurements: rejected, setpoint always finite, held",
+                finite and moved(o, 20.4, 22.0) < 0.01 and o["ctl"].state == "active"
+                and any("rejected" in l for l in o["logs"]))]
+
+    # 8: rod_servo silent right after a shove away from the wall (the last command: back toward it):
+    # held where it is, not flown on to the last setpoint
+    o = run_case("silent", lambda t, v: dict(push=np.array([0, -0.3, 0]) if 19.5 < t < 20.0 else np.zeros(3),
+                                             silent=19.94 < t < 21.5), 40.0)
+    m8 = moved(o, 20.4, 21.5, axis=1)
+    checks += [("rod_servo silent: holds where it is (not the last setpoint), then recovers",
+                m8 < 0.015 and o["ctl"].state == "active" and abs(o["errs"][-1][1] - D) < 0.01)]
+    print(f"  silent 1.5 s after a shove: moved {m8 * 1e3:.1f} mm toward / away from the wall while silent")
+
+    # 9: tag point 10 cm off the depth wall (and 5 cm sideways) for 2 s: inconsistent, held
+    o = run_case("offwall", lambda t, v: dict(tag_shift=[0.05, 0.0, 0.10] if 20 < t < 22 else None), 26.0)
+    checks += [("tag off the depth wall: not followed (held)", moved(o, 20.3, 22.0, axis=2) < 0.01
+                and o["ctl"].state == "active")]
+
+    # 10: a wrong tag point 8 cm sideways for 0.3 s (< jump_frames): not followed
+    o = run_case("jump", lambda t, v: dict(tag_shift=[0.08, 0.0, 0.0] if 20 < t < 20.3 else None), 24.0)
+    checks += [("a short tag jump: not followed", moved(o, 20.0, 21.0, axis=2) < 0.005)]
+
+    # 11: no usable PX4 state for 4 s: gives up (PX4's own failsafe flies meanwhile)
+    o = run_case("nopx4", lambda t, v: dict(no_px4=t > 20), 25.0)
+    checks += [("PX4 state lost: gives up", o["ctl"].state == "off" and "no usable state" in o["ctl"].reason)]
 
     # 5: HOVER off -> exits to Position; 6: pilot takes over -> stops
     o = run_case("off", lambda t, v: dict(engage=t < 20), 25.0)
@@ -855,6 +1082,8 @@ def main():
     ap.add_argument("--compid", type=int, default=193, help="MAVLink component id (191 VIO, 192 the arm's trigger)")
     ap.add_argument("--port", type=int, default=HOVER_PORT, help="rod_servo's measurements (localhost UDP)")
     ap.add_argument("--rate", type=float, default=50.0, help="setpoints per second")
+    ap.add_argument("--watchdog-s", type=float, default=0.5,
+                    help="the main loop silent this long: stop sending setpoints (PX4's failsafe takes over)")
     ap.add_argument("--exit-mode", default="POSCTL", choices=("POSCTL", "HOLD"), help="mode to hand back in")
     ap.add_argument("--log", metavar="DIR", default=None, help="JSON line per measurement: errors, setpoint")
     g = ap.add_argument_group("control (HoverParams; lengths in m, speeds in m/s, times in s)")

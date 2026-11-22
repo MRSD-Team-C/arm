@@ -485,8 +485,8 @@ the drone with two PID loops on the Jetson, sent to PX4 as position setpoints
 (local NED, the yaw held as it was at the click):
 
 - depth (forward / back): the camera's perpendicular distance to the wall plane
-  fit to the D435 depth, brought slowly (`--approach-speed`, 0.05 m/s) to
-  `--distance-m` (0.35 m);
+  fit to the D435 depth, brought slowly (`--approach-speed`, 0.03 m/s) to
+  `--distance-m` (0.5 m);
 - tag (left / right, up / down): the reference tag's centre, placed every frame
   by the whole board's pose (all visible tags, jump-filtered, laid onto the depth
   wall), held where it was in the camera at the click.
@@ -497,7 +497,12 @@ modes or moving the sticks (with `COM_RC_OVERRIDE` set for Offboard), after whic
 wall_hover stops commanding. It holds an axis whose measurement is missing,
 leaves after 3 s without the tag, backs off below 0.25 m, backs off blind when
 the depth vanishes up close (the D435 sees nothing nearer than ~0.2 m), and PX4's
-own Offboard-loss failsafe covers wall_hover dying. The arm is independent of
+own Offboard-loss failsafe covers wall_hover dying. Measurements that aren't finite
+and plausible, a tag point off the depth wall, a short jump: held, never followed;
+an axis without its measurement (or rod_servo silent) is held where the vehicle is
+then. Setpoints stop (PX4's failsafe takes over) while PX4's position / attitude
+isn't current, or wall_hover's loop stalls. Slow by default: at most 0.08 m per axis
+ahead of the vehicle (~0.08 m/s), the setpoint never faster than 0.15 m/s. The arm is independent of
 all this: START / targets / TELEOP work as before while the drone holds.
 
 wall_hover needs its own MAVLink link to the Cube (`HOVER_MAVLINK_URL`; never the
