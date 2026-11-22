@@ -70,6 +70,30 @@ python -m real.ground_station
 
 Press START, then click a point on the board.
 
+## 4b. Drone hover, dry run, watched live (nothing sent to PX4)
+
+On the Jetson, after the servo (same image: `docker compose build servo` covers it):
+
+```
+HOVER_MAVLINK_URL=/dev/ttyXXX docker compose run -d --name wall-hover --rm wall-hover \
+  python -m real.wall_hover --mavlink /dev/ttyXXX --log logs --dry-run \
+  --depth-ki 0 --tag-ki 0 --max-step-m 0.15 --approach-speed 0
+```
+
+(No integrator: the drone doesn't follow, so it would only wind up. A wider clamp:
+nothing is sent anyway. No approach: hold the distance it was clicked at.)
+
+On the laptop, next to the ground station:
+
+```
+python -m real.hover_viz               # subscribes to 192.168.144.20:5008 over Herelink
+python -m real.hover_viz --replay logs/hover-<time>.jsonl            # afterwards (scp the log over)
+python -m real.hover_viz --replay LOG --headless --record hover.mp4  # to a video
+```
+
+Fly to the wall in Position mode, press HOVER, then push the drone off the hold
+point one axis at a time (10 cm, hold 3 s, back). `f` makes the window full screen.
+
 ## 5. Stop the arm (on the Jetson)
 
 ```

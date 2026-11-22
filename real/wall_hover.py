@@ -55,6 +55,11 @@ The ground station's link going down makes rod_servo end the session (exit).
     python -m real.wall_hover --mavlink udpin:127.0.0.1:14540     # PX4 SITL (sim/run_sim.sh)
     python -m real.wall_hover --mavlink /dev/ttyXXX --baud 921600  # the drone: a Cube port of its own
     python -m real.wall_hover --self-test                         # offline: simulated vehicle and camera
+
+Watching it: --log DIR writes a JSON line per measurement (log_record; real.plot_hover plots one), and
+real.hover_viz on the ground station subscribes to --viz-port (5008, over Herelink's IP link) and draws
+the offset (PX4's and the camera's) and the correction live -- with --dry-run, the control shown in
+flight without PX4 flying it.
 """
 
 import argparse
@@ -77,6 +82,8 @@ from dataclasses import asdict, dataclass
 import numpy as np
 
 HOVER_PORT = 5007
+VIZ_PORT = 5008     # real.hover_viz (the ground station) subscribes here
+VIZ_SUB_S = 3.0     # it re-subscribes every second; silent this long: stop streaming to it
 PX4_POS_P = 0.95   # PX4's position gain (MPC_XY_P / MPC_Z_P defaults): m/s of velocity per m of setpoint offset
 
 # camera optical frame (x right, y down, z forward) -> body FRD, for a camera looking forward
@@ -130,6 +137,7 @@ class Pid:
 
     def reset(self):
         self.i, self.prev, self.d = 0.0, None, 0.0
+        self.terms = None
 
     def update(self, e, dt):
         if self.prev is not None and dt > 0:
@@ -139,6 +147,7 @@ class Pid:
         u = self.kp * e + self.i + self.kd * self.d
         if abs(e) < self.i_zone and (abs(u) < self.out_max or np.sign(e) != np.sign(u)):   # anti-windup
             self.i = float(np.clip(self.i + self.ki * e * dt, -self.i_max, self.i_max))
+        self.terms = (self.kp * e, self.i, self.kd * self.d)   # for the log
         return float(np.clip(self.kp * e + self.i + self.kd * self.d, -self.out_max, self.out_max))
 
 
@@ -247,6 +256,8 @@ class HoverController:
         self.held_all = False         # rod_servo silent: the whole setpoint re-anchored at the vehicle
         self.t_veh = None             # last time PX4's state was usable
         self.n_bad = 0                # measurements with rejected (non-finite / implausible) fields
+        self.dbg = None               # this measurement's control internals, for the log (_control)
+        self.hold = None              # PX4's position and d_ref when the loops started (_reset_loops)
 
     # --- helpers
 
@@ -281,6 +292,7 @@ class HoverController:
         """meas: rod_servo's datagram (dict) or None; veh: dict(pos (ned), att (roll, pitch, yaw),
         mode (str or None), armed, in_air, pos_at(t) -> ned position at time t) or None (no word)."""
         if meas is not None:
+            self.dbg = None
             meas, bad = clean_measurement(meas)
             if bad:
                 self.n_bad += 1
@@ -394,6 +406,7 @@ class HoverController:
         self.backoff, self.err, self.d, self.note = 0.0, None, meas.get("d"), ""
         self.anchor_n = self.anchor_t = None
         self.held_all = False
+        self.hold = None
         self.t_veh = now
         self._set("lead", now, "")
         self.reason = ""
@@ -405,6 +418,9 @@ class HoverController:
             pid.reset()
         self.d_ref = self.d if self.d is not None else self.p.distance_m   # the ramp starts where it is
         self.setpoint = (np.asarray(veh["pos"], dtype=float), self.yaw)
+        # for the log / hover_viz: where the vehicle was when the loops started (PX4's word), and the depth
+        # reference then -- the hold point in NED is there, moved along the wall normal as d_ref ramps
+        self.hold = dict(pos=np.asarray(veh["pos"], dtype=float).tolist(), d0=self.d_ref)
         self.t_ctl = None
         self.tag_last = self.d_last = None
         self.tag_jumps = self.d_jumps = 0
@@ -513,6 +529,23 @@ class HoverController:
         elif now - self.t_tag > p.hold_s:
             notes.append("tag not seen: holding left / right / up / down")
         self.err = (e_n, e1, e2)
+        # for the log: where the camera says the vehicle is off the hold point (distance_m off the wall,
+        # the tag where it was at the click), raw (no deadband, the final distance, not the ramp), along
+        # the wall frame in NED: fwd (into the wall, -n), right (t1), down (t2)
+        terms = lambda pid: None if pid.terms is None else [round(x, 5) for x in pid.terms]   # noqa: E731
+        self.dbg = dict(pos_f=pos.tolist(), att=[float(a) for a in veh["att"]],
+                        fwd=(-(r_nc @ n_c)).tolist(), right=(r_nc @ t1).tolist(), down=(r_nc @ t2).tolist(),
+                        off=[None if not wall_ok else p.distance_m - d,
+                             None if not tag_ok else -float((tag - ref) @ t1),
+                             None if not tag_ok else -float((tag - ref) @ t2)],
+                        off_ref=[None if not wall_ok else self.d_ref - d,   # the same, from the depth
+                                 None if not tag_ok else -float((tag - ref) @ t1),   # reference now (ramp)
+                                 None if not tag_ok else -float((tag - ref) @ t2)],
+                        hold=self.hold,
+                        d_ref=self.d_ref, pid=[terms(self.pid_n) if e_n is not None else None,
+                                                  terms(self.pid_t[0]) if e1 is not None else None,
+                                                  terms(self.pid_t[1]) if e2 is not None else None],
+                        disp=(r_nc @ disp_c).tolist())
 
         # the setpoint: from the vehicle's position on the axes being controlled; an axis without its
         # measurement this frame is held where the vehicle was when it went missing ("hold here")
@@ -713,6 +746,78 @@ def _interrupt(signum, frame):
     raise KeyboardInterrupt
 
 
+def _r(x, n=4):
+    """Round a number / vector for the log (None stays None)."""
+    if x is None:
+        return None
+    if isinstance(x, (list, tuple, np.ndarray)):
+        return [_r(v, n) for v in x]
+    return round(float(x), n)
+
+
+def log_header(params, dry, mavlink):
+    """The log's first line: the gains it ran with (real.plot_hover replays the controller with them)."""
+    return dict(header=True, params=asdict(params), dry=dry, mavlink=mavlink, t=round(time.time(), 3))
+
+
+def log_record(now, st, meas, ctl, vs, cmd_b, dry):
+    """One log line per measurement (real.plot_hover reads them):
+      t, the status (state, err_mm, d, d_ref, note...), dry
+      m      rod_servo's datagram as received (tag_cam, ref_cam, n_cam, d, t...): the controller can be replayed
+      sp     the setpoint (NED); pos, att: PX4's latest position, attitude; cmd_frd (dry run): setpoint - pos,
+             body FRD
+      ctl    the control internals of this frame (HoverController.dbg), while active:
+               pos_f   PX4's position at the frame's time (what the control used), att (roll, pitch, yaw)
+               fwd / right / down   the wall frame in NED (into the wall; the in-plane axes, ~camera x / y)
+               off     where the camera says the vehicle is off the hold point along fwd / right / down (m):
+                       distance_m off the wall, the tag where it was at the click -- raw, None if not measured
+               pid     [P, I, D] per axis (depth, right, down; m of displacement), disp: their sum in NED"""
+    sp = ctl.setpoint
+    dbg = ctl.dbg
+    if dbg is not None:
+        dbg = {k: (_r(v, 5) if k not in ("pid", "hold") else v) for k, v in dbg.items()}
+        if dbg.get("hold") is not None:
+            dbg["hold"] = dict(pos=_r(dbg["hold"]["pos"]), d0=_r(dbg["hold"]["d0"]))
+    return dict(t=round(now, 3), **st, meas_t=meas.get("t"), dry=dry, m=meas,
+                sp=None if sp is None else _r(sp[0]),
+                pos=None if vs is None else _r(vs["pos"]), att=None if vs is None else _r(vs["att"], 5),
+                cmd_frd=None if cmd_b is None else _r(cmd_b), ctl=dbg,
+                yaw0=None if ctl.yaw is None else round(float(ctl.yaw), 5))
+
+
+def viz_from_record(rec):
+    """real.hover_viz's frame, from a log record (log_record; live, and when a log is replayed): along the
+    wall frame (fwd = into the wall, right, down; m):
+      dev   PX4: the vehicle's position minus the hold point (where it was when the loops started, moved
+            along the wall normal as the depth reference ramps) -- PX4's word for how far off it is
+      cam   the camera's word for the same (from the tag and the depth wall)
+      cmd   the correction: the PIDs' displacement (what the setpoint adds to the position)
+    None while the loops aren't running (or an axis not measured)."""
+    c = rec.get("ctl")
+    note = rec.get("note") or ""
+    if note.startswith("DRY cmd"):   # run() puts the dry run's command in front of the controller's note
+        note = note.split("; ", 1)[1] if "; " in note else ""
+    out = dict(t=rec["t"], state=rec.get("state"), dry=rec.get("dry"), px4=rec.get("px4"),
+               session=rec.get("session"), note=note, reason=rec.get("reason") or "",
+               d=rec.get("d"), d_ref=rec.get("d_ref"), dev=None, cam=None, cmd=None, yaw_deg=None)
+    if c is None:
+        return out
+    B = np.array([c["fwd"], c["right"], c["down"]], dtype=float)
+    hold = c.get("hold")
+    if hold is not None and c.get("pos_f") is not None:
+        dev = B @ (np.asarray(c["pos_f"], float) - np.asarray(hold["pos"], float))
+        if c.get("d_ref") is not None and hold.get("d0") is not None:
+            dev[0] -= hold["d0"] - c["d_ref"]   # the hold point moved toward the wall as d_ref ramped
+        out["dev"] = _r(dev)
+    out["cam"] = [None if x is None else round(x, 4) for x in c.get("off_ref") or [None] * 3]
+    if c.get("disp") is not None:
+        out["cmd"] = _r(B @ np.asarray(c["disp"], float))
+    att = rec.get("att") or c.get("att")
+    if att is not None and rec.get("yaw0") is not None:
+        out["yaw_deg"] = round(math.degrees((att[2] - rec["yaw0"] + math.pi) % (2 * math.pi) - math.pi), 2)
+    return out
+
+
 def run(args):
     # docker stop (SIGTERM) and a closed terminal (SIGHUP) as Ctrl-C: hand the drone back first
     signal.signal(signal.SIGTERM, _interrupt)
@@ -743,7 +848,15 @@ def run(args):
     if args.log:
         os.makedirs(args.log, exist_ok=True)
         log = open(os.path.join(args.log, time.strftime("hover-%Y%m%d-%H%M%S.jsonl")), "a", buffering=1)
-        print(f"log: {log.name}")
+        log.write(json.dumps(log_header(params, dry, args.mavlink)) + "\n")
+        print(f"log: {log.name}  (plot: python -m real.plot_hover {log.name})")
+    viz = None   # hover_viz on the ground station: it subscribes (a datagram to --viz-port, every second),
+    #              each measurement's viz_from_record goes back to it until it has been silent VIZ_SUB_S
+    if args.viz_port:
+        viz = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        viz.bind(("0.0.0.0", args.viz_port))
+        viz.setblocking(False)
+    viz_peer, t_viz_sub = None, -math.inf
     stop = threading.Event()
     lock = threading.Lock()
     alive = dict(t=time.monotonic())   # the main loop's watchdog: it runs every <= 50 ms (socket timeout)
@@ -822,14 +935,27 @@ def run(args):
                 except OSError:
                     pass
                 t_status = now
-            if log is not None and meas is not None:
-                sp = ctl.setpoint
-                vs = veh.state()
-                log.write(json.dumps(dict(t=round(now, 3), **st, meas_t=meas.get("t"), dry=dry,
-                                          sp=None if sp is None else [round(float(x), 4) for x in sp[0]],
-                                          pos=None if vs is None else [round(float(x), 4) for x in vs["pos"]],
-                                          cmd_frd=None if cmd_b is None else [round(float(x), 4) for x in cmd_b]))
-                          + "\n")
+            if viz is not None:
+                while True:
+                    try:
+                        _, addr = viz.recvfrom(1024)
+                    except (BlockingIOError, InterruptedError):
+                        break
+                    except OSError:
+                        continue
+                    if addr != viz_peer:
+                        print(f"hover_viz: streaming to {addr[0]}:{addr[1]}", flush=True)
+                    viz_peer, t_viz_sub = addr, now
+            viz_on = viz_peer is not None and now - t_viz_sub < VIZ_SUB_S
+            if meas is not None and (log is not None or viz_on):
+                rec = log_record(now, st, meas, ctl, veh.state(), cmd_b, dry)
+                if log is not None:
+                    log.write(json.dumps(rec) + "\n")
+                if viz_on:
+                    try:
+                        viz.sendto(json.dumps(viz_from_record(rec)).encode(), viz_peer)
+                    except OSError:
+                        pass   # the link is down: never the control's problem
             if dry and now - t_print > dry_period and ctl.state != "off":
                 t_print = now
                 e = st["err_mm"] or [None] * 3
@@ -865,6 +991,8 @@ def run(args):
             time.sleep(0.05)
         stop.set()
         veh.close()
+        if viz is not None:
+            viz.close()
         if log is not None:
             log.close()
 
@@ -1086,6 +1214,8 @@ def main():
                     help="the main loop silent this long: stop sending setpoints (PX4's failsafe takes over)")
     ap.add_argument("--exit-mode", default="POSCTL", choices=("POSCTL", "HOLD"), help="mode to hand back in")
     ap.add_argument("--log", metavar="DIR", default=None, help="JSON line per measurement: errors, setpoint")
+    ap.add_argument("--viz-port", type=int, default=VIZ_PORT,
+                    help="UDP port (all interfaces) real.hover_viz subscribes on, to watch the control live; 0: off")
     g = ap.add_argument_group("control (HoverParams; lengths in m, speeds in m/s, times in s)")
     for name, val in asdict(HoverParams()).items():
         g.add_argument("--" + name.replace("_", "-"), dest=name, type=float, default=val)

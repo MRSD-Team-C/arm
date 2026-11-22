@@ -513,5 +513,17 @@ HOVER_MAVLINK_URL=/dev/ttyXXX docker compose run -d --name wall-hover --rm wall-
 python -m real.wall_hover --self-test     # offline: simulated vehicle and camera
 ```
 
+To show the control without letting it fly: `--dry-run` (PX4 is only read; the
+pilot holds the drone in Position mode) with `--log logs`, then
+`python -m real.plot_hover logs/hover-<time>.jsonl`: the camera's measured motion
+against PX4's position (slope ~1 = vision, frames and signs right), the hold point
+it places in NED (stays put while the drone moves), and the offset flown vs. that
+predicted with wall_hover (the controller replayed on the log through an assumed PX4
+position loop -- check `--px4-tau` against SITL). `--demo DIR`: a simulated flight.
+Live, on the ground station: `python -m real.hover_viz` (wall_hover's `--viz-port`
+5008 over Herelink) draws the offset by PX4 and by the camera, and the correction,
+from behind and from above, with the last 10 s per axis; `--replay LOG` plays a log
+in the same window (JETSON_RUN.md 4b).
+
 PX4 parameters to check before flying it: `COM_OF_LOSS_T` (Offboard loss
 timeout), `COM_OBL_RC_ACT` (0: Position), `COM_RC_OVERRIDE` (Offboard bit).
