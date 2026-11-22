@@ -47,7 +47,9 @@ Wall map (under the video, right of the buttons; not on the video): the whole ta
 wall from --board (calibration/wall_board.json: the four sheets, their tags and
 circles C1-C4, in blue), with the robot's target on it -- magenta, green once the rod touches it.
 
-The status line under the buttons shows where the robot is with its target, one of:
+Under the buttons, a small line shows the link (age of the last status from the robot),
+whether the arm is started, its path (with the followed target's number), wall and the
+distance ahead. Under it, in large type, where the robot is with its target, one of:
   START ARM            started (START), no target yet: click one
   TARGET SELECTED #n   a target is picked (the arm holds, backs out or waits to retry)
   PLANNING #n          planning the contact, moving to it, or going straight in
@@ -77,8 +79,9 @@ LINK = "udp:192.168.144.20:5005"
 LEADER_PORT = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B7A001385-if00"
 UI_W = 1280          # bar layout width in px; scaled to the video's width
 BTN_H, BTN_PAD = 44, 10   # button row: button height, padding around and between buttons
-STATUS_H = 50        # the status line's height
-BAR_H = BTN_H + 2 * BTN_PAD + STATUS_H + 10   # buttons + the status line
+LINE_H = 26          # the link line's height
+STATUS_H = 50        # the target status line's height
+BAR_H = BTN_H + 2 * BTN_PAD + LINE_H + STATUS_H + 10   # buttons + the link line + the target status
 LINK_STALE_S = 2.0   # status older than this: show the link as lost
 VIDEO_STALE_S = 1.0  # newest video frame older than this: show it as stale
 # What the camera sees ahead this close to the arm's base (m; rod_servo's ahead_m, from the
@@ -427,7 +430,27 @@ def main():
             _draw_buttons(bar, buttons, k, pressed)
             ui["buttons"], ui["bar_y"] = buttons, frame.shape[0]
 
-            # --- the target's status: one line under the buttons
+            # --- the link line (small) under the buttons
+            y0 = BTN_H + 2 * BTN_PAD
+            if age is None:
+                link_line, link_color = f"link: no status from {args.link} yet", (0, 0, 255)
+            elif age > LINK_STALE_S:
+                link_line, link_color = f"link: LOST (last status {age:.1f} s ago)", (0, 0, 255)
+            else:
+                arm = ("RC STOP" if status.get("rc") == "stop" else
+                       f"TELEOP ({status.get('teleop')}, max err {status.get('teleop_err')} deg)"
+                       if status.get("mode") == "teleop" else
+                       "STARTED" if status.get("started") else "STOPPED (START to start)")
+                link_line = (f"link: ok  |  ARM: {arm}  |  path: {status.get('plan')}  |  "
+                             f"wall: {'yes' if status.get('wall') else 'no'}"
+                             + ("" if status.get("ahead_m") is None else "  |  ahead: no depth"
+                                if status["ahead_m"] <= 0 else f"  |  ahead: {status['ahead_m']:.2f} m"))
+                link_color = ((0, 0, 255) if status.get("rc") == "stop" else
+                              (255, 255, 0) if status.get("mode") == "teleop" else
+                              (0, 255, 0) if status.get("started") else (0, 165, 255))
+            _text(bar, link_line, (round(10 * k), round((y0 + 18) * k)), link_color, 0.55 * k, max(1, round(k)))
+
+            # --- the target's status: one big line under it
             if sel is not None and st.get("reached"):
                 if ui["contact"] is None or ui["contact"][0] != sel:
                     ui["contact"] = (sel, now)
@@ -440,7 +463,7 @@ def main():
                         if str(st.get("plan")).startswith(("planning", "transit", "contact")) else
                         (f"TARGET SELECTED  #{sel}", (255, 255, 0)))
             if line is not None:
-                _text(bar, line[0], (round(14 * k), round((BTN_H + 2 * BTN_PAD + STATUS_H - 12) * k)), line[1],
+                _text(bar, line[0], (round(14 * k), round((y0 + LINE_H + STATUS_H - 12) * k)), line[1],
                       1.1 * k, max(1, round(2 * k)))
             if panel is not None:
                 bar = np.hstack([bar, np.vstack([panel, np.zeros((bar_h - panel.shape[0],) + panel.shape[1:],
