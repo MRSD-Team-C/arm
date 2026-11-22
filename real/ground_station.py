@@ -48,6 +48,7 @@ wall from --board (calibration/wall_board.json: the four sheets, their tags and
 circles C1-C4, in blue), with the robot's target on it -- magenta, green once the rod touches it.
 
 The status line under the buttons shows where the robot is with its target, one of:
+  START ARM            started (START), no target yet: click one
   TARGET SELECTED #n   a target is picked (the arm holds, backs out or waits to retry)
   PLANNING #n          planning the contact, moving to it, or going straight in
   CONTACT HOLD #n  x s the rod is at the contact: how long it has held there
@@ -433,7 +434,8 @@ def main():
                 line = f"CONTACT HOLD  #{sel}  {now - ui['contact'][1]:.1f} s", (0, 255, 0)
             else:
                 ui["contact"] = None
-                line = (None if sel is None else
+                line = (("START ARM", (255, 255, 255)) if sel is None and started else
+                        None if sel is None else
                         (f"PLANNING  #{sel}", (0, 255, 255))
                         if str(st.get("plan")).startswith(("planning", "transit", "contact")) else
                         (f"TARGET SELECTED  #{sel}", (255, 255, 0)))
