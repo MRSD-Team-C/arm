@@ -523,7 +523,7 @@ position loop -- check `--px4-tau` against SITL). `--demo DIR`: a simulated flig
 Live, on the ground station: `python -m real.hover_viz` (wall_hover's `--viz-port`
 5008 over Herelink) draws the offset by PX4 and by the camera, and the correction,
 from behind and from above, with the last 10 s per axis; `--replay LOG` plays a log
-in the same window (JETSON_RUN.md 4b).
+in the same window (JETSON_RUN.md section 3).
 
 PX4 parameters to check before flying it: `COM_OF_LOSS_T` (Offboard loss
 timeout), `COM_OBL_RC_ACT` (0: Position), `COM_RC_OVERRIDE` (Offboard bit).
