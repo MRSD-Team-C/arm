@@ -65,5 +65,6 @@ services:
     volumes:
       - /dev:/dev
       - ./logs:/app/logs
-    command: [python, -m, real.wall_hover, --mavlink, "${HOVER_MAVLINK_URL:?set HOVER_MAVLINK_URL to the Cube link}",
-              --log, logs]
+    # ${...:-}, not ${...:?}: compose interpolates the whole file for every command (docker compose build
+    # servo too), so a required variable here broke them all; wall_hover refuses an empty --mavlink itself
+    command: [python, -m, real.wall_hover, --mavlink, "${HOVER_MAVLINK_URL:-}", --log, logs]
