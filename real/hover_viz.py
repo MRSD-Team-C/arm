@@ -38,7 +38,9 @@ import numpy as np
 from real.wall_hover import VIZ_PORT, rot_ned_body, viz_from_record
 
 WIN = "wall hover -- live"
-W, H = 1280, 800
+W, H = 1280, 800    # drawn at this size; the top BANNER_H rows (no banner any more) are cropped off
+BANNER_H = 44
+OUT_H = H - BANNER_H   # what the window and --record show
 FPS = 30
 HIST_S = 10.0       # the strip charts
 TRAIL_S = 3.0       # the vehicle's trail in the views
@@ -67,8 +69,6 @@ C_DEV = (229, 135, 57)     # blue: PX4
 C_CAM = (38, 89, 217)      # orange: the camera
 C_OK = (112, 158, 25)      # aqua-green: correction against the offset
 C_BAD = (103, 103, 230)    # red: not
-C_DRY = (0, 110, 200)      # banner: dry run (amber)
-C_LIVE = (40, 40, 200)     # banner: flying for real
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 
 
@@ -199,6 +199,17 @@ class ReplaySource:
                     continue
                 recs.append(r)
         self.legacy = bool(recs) and not any("ctl" in r for r in recs)
+        # logs from before pos_click was logged: PX4's position at each session's click is the first record
+        # of the session that isn't "off" (the controller's _start)
+        click = {}
+        for r in recs:
+            s = r.get("session")
+            if s is not None and s not in click and r.get("state") not in (None, "off") and r.get("pos"):
+                click[s] = r["pos"]
+        for r in recs:
+            h = (r.get("ctl") or {}).get("hold")
+            if h is not None and h.get("pos_click") is None and r.get("session") in click:
+                h["pos_click"] = click[r["session"]]
         self.frames = legacy_frames(recs) if self.legacy else [viz_from_record(r) for r in recs]
         if not self.frames:
             raise SystemExit(f"{path}: no records")
@@ -304,6 +315,12 @@ def judge_color(dev, cmd):
     return C_OK if j > 0 else C_BAD if j < 0 else INK2
 
 
+def controlled(f, k):
+    """Axis k was controlled in this frame: the camera measured it (else the controller held it: no command)."""
+    cam = f.get("cam")
+    return cam is not None and cam[k] is not None
+
+
 def agreement(hist):
     """Per axis and overall: (frames with the command against the offset, frames judged), where the
     vehicle was more than JUDGE_M off on that axis."""
@@ -312,12 +329,32 @@ def agreement(hist):
         n = good = 0
         for f in hist:
             d, c = ref(f), f.get("cmd")
-            if d is None or c is None or d[k] is None or c[k] is None or abs(d[k]) < JUDGE_M:
+            if d is None or c is None or d[k] is None or c[k] is None or abs(d[k]) < JUDGE_M or not controlled(f, k):
                 continue
             n += 1
             good += (c[k] * d[k] < 0)
         per.append((good, n))
     return per
+
+
+def residuals(hist):
+    """rms of the offset, and of what would be left of it after the command (offset + command: where the
+    vehicle would be if PX4 flew the correction), over the history: per axis and pooled. None: no data."""
+    out, o_all, r_all = {}, [], []
+    for k in range(3):
+        o, r = [], []
+        for f in hist:
+            d, c = ref(f), f.get("cmd")
+            if d is None or c is None or d[k] is None or c[k] is None or not controlled(f, k):
+                continue
+            o.append(d[k])
+            r.append(d[k] + c[k])
+        out[k] = (float(np.sqrt(np.mean(np.square(o)))), float(np.sqrt(np.mean(np.square(r))))) if o else None
+        o_all += o
+        r_all += r
+    out["all"] = (float(np.sqrt(np.mean(np.square(o_all)))), float(np.sqrt(np.mean(np.square(r_all))))) \
+        if o_all else None
+    return out
 
 
 def strip(img, x, y, w, h, hist, t_now, k, rng):
@@ -357,17 +394,11 @@ def strip(img, x, y, w, h, hist, t_now, k, rng):
 
 def render(hist, latest, banner, age, rng, info, strip_rng):
     img = np.full((H, W, 3), BG, np.uint8)
-    # --- banner
+    # --- status line (the top of what is shown: the rows above it are cropped off)
     f = latest
-    dry = f is not None and f.get("dry")
     if f is None:
-        col, s = PANEL, banner
-    elif dry:
-        col, s = C_DRY, "DRY RUN  --  commands are NOT sent to PX4: the pilot flies, we only show the correction"
-    else:
-        col, s = C_LIVE, "LIVE  --  wall_hover sends these commands to PX4"
-    cv2.rectangle(img, (0, 0), (W, 44), col, -1)
-    _txt(img, s, (16, 29), INK, 0.62, 2 if f is not None else 1)
+        cv2.rectangle(img, (0, 44), (W, 72), PANEL, -1)
+        _txt(img, banner, (16, 64), INK2, 0.52)
     if f is not None:
         tag = f.get("cam") is not None and f["cam"][1] is not None
         wall = f.get("cam") is not None and f["cam"][0] is not None
@@ -400,32 +431,47 @@ def render(hist, latest, banner, age, rng, info, strip_rng):
     ag = agreement(hist)
     g = sum(a for a, _ in ag)
     n = sum(b for _, b in ag)
-    _txt(img, "correction against the offset", (x + 14, 110), INK2, 0.5)
+    rs = residuals(hist)
     by = "by PX4" if JUDGE["by"] == "px4" and f is not None and f.get("dev") is not None else "as the camera sees it"
-    _txt(img, f"last {HIST_S:.0f} s, while > {JUDGE_M * 100:.1f} cm off ({by})", (x + 14, 130), MUTED, 0.42)
-    if n:
-        pct = 100.0 * g / n
-        _txt(img, f"{pct:.0f}%", (x + 14, 196), C_OK if pct >= 90 else C_BAD if pct < 70 else INK, 2.2, 4)
+    _txt(img, f"off the hold point, rms over the last {HIST_S:.0f} s ({by})", (x + 14, 110), INK2, 0.5)
+    _txt(img, "now  ->  after the correction command", (x + 14, 130), MUTED, 0.42)
+    if rs["all"] is not None:
+        r0, r1 = rs["all"]
+        a = f"{r0 * 100:.1f}"
+        _txt(img, a, (x + 14, 186), INK, 1.5, 3)
+        xa = x + 14 + _txt_w(a, 1.5, 3) + 14
+        cv2.arrowedLine(img, (xa, 172), (xa + 40, 172), MUTED, 3, cv2.LINE_AA, tipLength=0.35)
+        b = f"{r1 * 100:.1f} cm"
+        _txt(img, b, (xa + 56, 186), C_OK if r1 <= 0.5 * r0 else C_BAD if r1 >= r0 else INK, 1.5, 3)
+        red = (1.0 - r1 / r0) * 100 if r0 > 1e-6 else 0.0
+        line = f"{red:+.0f}%".replace("+", "-", 1) if red >= 0 else f"+{-red:.0f}%"
+        if n:
+            line += f"     direction right in {100.0 * g / n:.0f}% of frames > {JUDGE_M * 100:.1f} cm off"
+        _txt(img, line, (x + 14, 214), INK2, 0.45)
     elif f is None or f.get("state") in (None, "off"):
         _txt(img, "press HOVER", (x + 14, 186), MUTED, 1.1, 2)
         _txt(img, "in the ground station (wall_hover --dry-run)", (x + 14, 212), MUTED, 0.42)
     else:
         _txt(img, "--", (x + 14, 186), MUTED, 1.6, 3)
-        _txt(img, "holding still: push the drone off", (x + 14, 212), MUTED, 0.42)
-    yy = 236
+    yy = 240
     for k in range(3):
-        a, b = ag[k]
         d = ref(f)
         c = f.get("cmd") if f else None
         dk = None if d is None or d[k] is None else d[k] * 100
         ck = None if c is None or c[k] is None else c[k] * 100
         _txt(img, AXES[k], (x + 14, yy), INK, 0.55)
-        _txt(img, "--" if not b else f"{100 * a / b:.0f}% of {b}", (x + 80, yy), INK2, 0.5)
-        line = (f"off {dk:+5.1f} cm" if dk is not None else "off   --  ") + \
-               ("   cmd " + (f"{ck:+5.1f} cm" if ck is not None else "--"))
-        col = INK2
-        if dk is not None and ck is not None and abs(dk) >= JUDGE_M * 100:
-            col = C_OK if dk * ck < 0 else C_BAD
+        if rs[k] is not None:
+            r0, r1 = rs[k]
+            _txt(img, f"{r0 * 100:.1f}  ->  {r1 * 100:.1f} cm rms", (x + 80, yy), INK2, 0.5)
+        else:
+            _txt(img, "--", (x + 80, yy), INK2, 0.5)
+        if dk is not None and ck is not None:
+            line = f"now off {dk:+5.1f}   cmd {ck:+5.1f}   ->  {dk + ck:+5.1f} cm"
+            col = INK2
+            if abs(dk) >= JUDGE_M * 100:
+                col = C_OK if abs(dk + ck) <= 0.5 * abs(dk) else C_BAD if abs(dk + ck) >= abs(dk) else INK
+        else:
+            line, col = "now off   --", INK2
         _txt(img, line, (x + 14, yy + 22), col, 0.5)
         yy += 50
     yy += 4
@@ -459,7 +505,7 @@ def render(hist, latest, banner, age, rng, info, strip_rng):
     _txt(img, "by the camera", (lx + 270, y0 - 4), INK2, 0.42)
     cv2.line(img, (lx + 400, y0 - 8), (lx + 424, y0 - 8), C_OK, 2)
     _txt(img, "correction command", (lx + 430, y0 - 4), INK2, 0.42)
-    return img
+    return img[BANNER_H:]
 
 
 # ------------------------------------------------------------ main
@@ -497,10 +543,10 @@ def main():
     latest = None
     writer = None
     if args.record:
-        writer = cv2.VideoWriter(args.record, cv2.VideoWriter_fourcc(*"mp4v"), FPS, (W, H))
+        writer = cv2.VideoWriter(args.record, cv2.VideoWriter_fourcc(*"mp4v"), FPS, (W, OUT_H))
     if not args.headless:
         cv2.namedWindow(WIN, cv2.WINDOW_NORMAL)
-        cv2.resizeWindow(WIN, W, H)
+        cv2.resizeWindow(WIN, W, OUT_H)
     speed, paused, full = args.speed, False, False
     t_log = (src.t0 + args.start) if args.replay else None
     if args.replay and args.start > 0:

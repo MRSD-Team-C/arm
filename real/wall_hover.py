@@ -258,6 +258,7 @@ class HoverController:
         self.n_bad = 0                # measurements with rejected (non-finite / implausible) fields
         self.dbg = None               # this measurement's control internals, for the log (_control)
         self.hold = None              # PX4's position and d_ref when the loops started (_reset_loops)
+        self.pos_click = None         # PX4's position at the click (_start), when the tag reference was taken
 
     # --- helpers
 
@@ -401,6 +402,7 @@ class HoverController:
 
     def _start(self, now, meas, veh):
         self.yaw = veh["att"][2]
+        self.pos_click = np.asarray(veh["pos"], dtype=float).tolist()   # the tag reference is taken now
         self.setpoint = (np.asarray(veh["pos"], dtype=float), self.yaw)
         self.t_tag = self.t_wall = now
         self.backoff, self.err, self.d, self.note = 0.0, None, meas.get("d"), ""
@@ -420,7 +422,7 @@ class HoverController:
         self.setpoint = (np.asarray(veh["pos"], dtype=float), self.yaw)
         # for the log / hover_viz: where the vehicle was when the loops started (PX4's word), and the depth
         # reference then -- the hold point in NED is there, moved along the wall normal as d_ref ramps
-        self.hold = dict(pos=np.asarray(veh["pos"], dtype=float).tolist(), d0=self.d_ref)
+        self.hold = dict(pos=np.asarray(veh["pos"], dtype=float).tolist(), d0=self.d_ref, pos_click=self.pos_click)
         self.t_ctl = None
         self.tag_last = self.d_last = None
         self.tag_jumps = self.d_jumps = 0
@@ -777,7 +779,8 @@ def log_record(now, st, meas, ctl, vs, cmd_b, dry):
     if dbg is not None:
         dbg = {k: (_r(v, 5) if k not in ("pid", "hold") else v) for k, v in dbg.items()}
         if dbg.get("hold") is not None:
-            dbg["hold"] = dict(pos=_r(dbg["hold"]["pos"]), d0=_r(dbg["hold"]["d0"]))
+            dbg["hold"] = dict(pos=_r(dbg["hold"]["pos"]), d0=_r(dbg["hold"]["d0"]),
+                               pos_click=_r(dbg["hold"].get("pos_click")))
     return dict(t=round(now, 3), **st, meas_t=meas.get("t"), dry=dry, m=meas,
                 sp=None if sp is None else _r(sp[0]),
                 pos=None if vs is None else _r(vs["pos"]), att=None if vs is None else _r(vs["att"], 5),
@@ -805,9 +808,14 @@ def viz_from_record(rec):
     B = np.array([c["fwd"], c["right"], c["down"]], dtype=float)
     hold = c.get("hold")
     if hold is not None and c.get("pos_f") is not None:
-        dev = B @ (np.asarray(c["pos_f"], float) - np.asarray(hold["pos"], float))
+        p = np.asarray(c["pos_f"], float)
+        dev = B @ (p - np.asarray(hold["pos"], float))
         if c.get("d_ref") is not None and hold.get("d0") is not None:
             dev[0] -= hold["d0"] - c["d_ref"]   # the hold point moved toward the wall as d_ref ramped
+        if hold.get("pos_click") is not None:
+            # in the wall plane the hold point is where the tag was at the click (~1 s before the loops
+            # start): from the click, as the camera's reference. The depth reference is set when they start
+            dev[1:] = (B @ (p - np.asarray(hold["pos_click"], float)))[1:]
         out["dev"] = _r(dev)
     out["cam"] = [None if x is None else round(x, 4) for x in c.get("off_ref") or [None] * 3]
     if c.get("disp") is not None:
@@ -825,6 +833,8 @@ def run(args):
     params = HoverParams(**{k: getattr(args, k) for k in asdict(HoverParams()) if hasattr(args, k)})
     ctl = HoverController(params, exit_mode=args.exit_mode)
     dry = args.dry_run
+    if not args.mavlink.strip():   # compose passes "${HOVER_MAVLINK_URL:-}": empty when it isn't set
+        raise SystemExit("no PX4 link: set HOVER_MAVLINK_URL to the Cube link (or --mavlink ...)")
     if args.mavlink.lower() == "none":
         if not dry:
             raise SystemExit("--mavlink none needs --dry-run")
