@@ -3,7 +3,7 @@ target position, driving the physical SO-101 through the planned arm
 trajectory. Gripper is left untouched throughout (no grasping).
 
     conda activate lerobot
-    python -m real.test_path_planning_real 0.20 0.0 0.12
+    python -m legacy.test_path_planning_real 0.20 0.0 0.12
 """
 
 import sys
@@ -14,7 +14,7 @@ import numpy as np
 from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
 from so101.ik import Chain
-from so101.path_planning import plan_touch
+from legacy.path_planning import plan_touch
 
 PORT = "/dev/ttyACM0"
 ROBOT_ID = "my_awesome_follower_arm"
@@ -25,7 +25,7 @@ MAX_STEP_DEG = 3.0  # hard per-motor cap per send_action call, for safety
 
 def main():
     if len(sys.argv) != 4:
-        sys.exit("usage: python -m real.test_path_planning_real x y z   (meters, base frame)")
+        sys.exit("usage: python -m legacy.test_path_planning_real x y z   (meters, base frame)")
     target = np.array([float(a) for a in sys.argv[1:4]])
 
     chain = Chain()

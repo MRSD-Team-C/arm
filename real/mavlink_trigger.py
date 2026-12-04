@@ -1,5 +1,5 @@
 """Start/stop requests from the flight controller (e.g. a Cube Orange) over
-MAVLink, for running real/visual_servo.py on a companion computer.
+MAVLink, for running legacy/visual_servo.py on a companion computer.
 
 Two trigger sources (pick one):
   RC switch  (--rc-channel N, default 8): servo while RC channel N is above
@@ -140,7 +140,7 @@ class MavlinkTrigger:
 
 
 def add_trigger_args(p):
-    """The trigger's command-line options, shared with real/visual_servo.py."""
+    """The trigger's command-line options, shared with legacy/visual_servo.py."""
     p.add_argument("--mavlink-baud", type=int, default=921600, help="serial baud rate of the MAVLink port")
     p.add_argument("--rc-channel", type=int, default=8,
                    help="trigger on this RC channel (1-18); 0 = MAV_CMD_USER_1 command mode instead")

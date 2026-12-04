@@ -5,7 +5,7 @@ No path_planning.py / gripper logic involved -- this only exercises the IK
 solver against real hardware.
 
     conda activate lerobot
-    python -m real.test_ik_real 0.20 0.0 0.15
+    python -m legacy.test_ik_real 0.20 0.0 0.15
 """
 
 import sys
@@ -32,7 +32,7 @@ def _ease(t):
 
 def main():
     if len(sys.argv) != 4:
-        sys.exit("usage: python -m real.test_ik_real x y z   (meters, base frame)")
+        sys.exit("usage: python -m legacy.test_ik_real x y z   (meters, base frame)")
     target = np.array([float(a) for a in sys.argv[1:4]])
 
     chain = Chain()

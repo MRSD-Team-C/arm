@@ -33,6 +33,13 @@ PORT = ARM_PORT if os.path.exists(ARM_PORT) else "/dev/ttyACM0"
 ROBOT_ID = "my_awesome_follower_arm"
 
 
+# shoulder_lift/elbow_flex stalled short of target under the default gains
+# (P=16, I=0 -- no integral term to cancel gravity droop), and the defaults made
+# the tip shake near the target after long moves even more than P=30, I=6, D=32
+# did. Tuned per joint on the real arm (the two carry different loads).
+HEAVY_JOINTS_PID = {"shoulder_lift": (25, 15, 32), "elbow_flex": (20, 15, 32)}
+
+
 class PlanError(Exception):
     pass
 
@@ -226,8 +233,6 @@ def start_robot(robot):
 
     The bus must be connected (robot.bus.connect()). The servos go limp for a moment
     while they are configured."""
-    from real.visual_servo import HEAVY_JOINTS_PID
-
     if not robot.bus.is_calibrated:
         robot.bus.disconnect(disable_torque=False)
         raise SystemExit("motor calibration differs from the calibration file -- run tools.write_wrist_ab_calibration")

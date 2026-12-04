@@ -14,7 +14,7 @@ is cleared.
 
 With --single there is no selection: the largest red circle in view is
 tracked as soon as it is confirmed, and kept while it stays in view; another
-circle is picked only while it is hidden (see real.servo_target).
+circle is picked only while it is hidden (see legacy.servo_target).
 
 Loop: detect circles (camera frame) -> pick the target -> transform to robot base frame -> plan a
 wall-safe joint path to it (so101.wall_collision) -> step the arm along that
@@ -79,9 +79,9 @@ MAVLink is opt-in through ARM_MAVLINK_URL or --mavlink; the VIO
 flight-controller cable is never used by this program.
 
     conda activate lerobot
-    python -m real.visual_servo            # pick a target by ID
-    python -m real.visual_servo --single   # auto-track the largest circle
-    python -m real.visual_servo --remote udp:5005 --video-out raw:5600 --display none
+    python -m legacy.visual_servo            # pick a target by ID
+    python -m legacy.visual_servo --single   # auto-track the largest circle
+    python -m legacy.visual_servo --remote udp:5005 --video-out raw:5600 --display none
 """
 
 import argparse
@@ -96,13 +96,14 @@ import numpy as np
 from so101.camera_config import DETECTOR_KWARGS, start_camera
 from so101.ik import Chain
 from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
-from so101.red_circle_detector import CircleTracker, RedCircleDetector
+from legacy.red_circle_detector import CircleTracker, RedCircleDetector
 from so101.wall_collision import (DEFAULT_RETREAT, ArmCollisionModel, WallTracker, arm_skeleton,
                                   densify, depth_to_points, plan_to_joints, plan_to_target)
 from real.home_pose import load_home, move_to_home
+from real.rod_common import HEAVY_JOINTS_PID
 from real.mavlink_trigger import FC_PORT, add_trigger_args, trigger_from_args
 from real.remote_link import open_command_link
-from real.servo_target import LargestSelector, ManualSelector, TargetFilter, visible_ids
+from legacy.servo_target import LargestSelector, ManualSelector, TargetFilter, visible_ids
 from real.teleop import GRIP_CAP, GRIP_STEP, TeleopFollower
 from real.video_stream import MjpegServer, RawFrameServer
 
@@ -114,11 +115,6 @@ ROBOT_ID = "my_awesome_follower_arm"
 CALIB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "calibration")
 CALIB_PATH = os.path.join(CALIB_DIR, "camera_robot_calibration.json")
 
-# shoulder_lift/elbow_flex stalled short of target under the default gains
-# (P=16, I=0 -- no integral term to cancel gravity droop), and the defaults made
-# the tip shake near the target after long moves even more than P=30, I=6, D=32
-# did. Tuned per joint on the real arm (the two carry different loads).
-HEAVY_JOINTS_PID = {"shoulder_lift": (25, 15, 32), "elbow_flex": (20, 15, 32)}
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)

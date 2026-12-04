@@ -1062,7 +1062,7 @@ def _self_test():
 
     D = HoverParams().distance_m
 
-    def run_case(name, script, t_end=40.0, expect=None):
+    def run_case(name, script, t_end=40.0):
         logs = []
         ctl = HoverController(HoverParams(), log=logs.append)
         cam0 = np.array([0.03, wall_e - (D + 0.15), -1.38])   # camera 15 cm beyond D, 3 cm right, 2 cm high

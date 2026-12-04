@@ -20,10 +20,10 @@ Controls (in the video window):
   q / Esc     quit
 
 Usage:
-  python -m so101.red_circle_detector
-  python -m so101.red_circle_detector --width 1280 --height 720 --fps 15
-  python -m so101.red_circle_detector --min-sat 80 --min-val 50 --min-radius 10
-  python -m so101.red_circle_detector --no-gui --select 1
+  python -m legacy.red_circle_detector
+  python -m legacy.red_circle_detector --width 1280 --height 720 --fps 15
+  python -m legacy.red_circle_detector --min-sat 80 --min-val 50 --min-radius 10
+  python -m legacy.red_circle_detector --no-gui --select 1
 """
 
 import argparse

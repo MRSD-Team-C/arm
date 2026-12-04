@@ -16,7 +16,7 @@ import time
 
 import numpy as np
 
-from so101.red_circle_detector import IdInput, draw, draw_tracks
+from legacy.red_circle_detector import IdInput, draw, draw_tracks
 
 
 def visible_ids(tracks):

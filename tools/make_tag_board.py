@@ -1,5 +1,5 @@
 """Printable calibration board: two tag36h11 markers and contact circles on
-the grid of so101/apriltag_grid.py, with a JSON description for the
+the grid of legacy/apriltag_grid.py, with a JSON description for the
 calibration scripts. With --target, the target board real.rod_servo works on.
 
 Layout (A4 landscape, mm, reference tag frame = grid frame):

@@ -1,4 +1,4 @@
-"""Video outputs for real.visual_servo's annotated frames.
+"""Video outputs for legacy.visual_servo's annotated frames.
 
 MjpegServer: MJPEG over HTTP, watched with real.ground_station or any browser
 (over WiFi, or for debugging):
@@ -136,7 +136,7 @@ class MjpegServer:
 class RawFrameServer:
     """Raw BGRx frames (width * height * 4 bytes each, back to back, no header)
     to every client of a TCP port, by default on localhost only. The reader must
-    know the frame size: real.visual_servo's is so101.camera_config.COLOR_MODE.
+    know the frame size: legacy.visual_servo's is so101.camera_config.COLOR_MODE.
     """
 
     def __init__(self, port, host="127.0.0.1"):

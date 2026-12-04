@@ -2,7 +2,7 @@
  "info": {
   "label": "baseline",
   "git": "fba7668",
-  "host": "cheny-Latitude-3420",
+  "host": "laptop",
   "arch": "x86_64",
   "cpu": "11th Gen Intel(R) Core(TM) i7-1165G7 @ 2.80GHz",
   "pinned_cpu": 1,

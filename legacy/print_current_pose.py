@@ -1,7 +1,7 @@
 """Print the SO-101 follower's current joint angles and end-effector position.
 
     conda activate lerobot
-    python -m real.print_current_pose
+    python -m legacy.print_current_pose
 """
 
 import numpy as np

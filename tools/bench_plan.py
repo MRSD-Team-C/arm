@@ -216,8 +216,9 @@ def run(args):
     total = sum(r["median_s"] for r in results)
     print(f"{'total':{width}s} {total * 1e3:7.0f} ms")
 
-    label = args.label or f"{_git()}-{platform.node()}"
-    info = dict(label=label, git=_git(), host=platform.node(), arch=platform.machine(), cpu=_cpu_model(),
+    host = "jetson" if platform.machine() == "aarch64" else "laptop"  # not the hostname: it names a person
+    label = args.label or f"{_git()}-{host}"
+    info = dict(label=label, git=_git(), host=host, arch=platform.machine(), cpu=_cpu_model(),
                 pinned_cpu=args.cpu, python=platform.python_version(), numpy=np.__version__,
                 openblas_threads=os.environ.get("OPENBLAS_NUM_THREADS"), repeats=args.repeats,
                 time=datetime.now().isoformat(timespec="seconds"), total_s=total,

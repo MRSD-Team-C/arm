@@ -1,4 +1,4 @@
-"""Command link between the ground station and real.visual_servo (remote mode).
+"""Command link between the ground station and legacy.visual_servo (remote mode).
 
 The control loop stays on the robot computer (Jetson); the link only carries
 small commands up and a small status dict down, so its latency or losses never
@@ -20,7 +20,7 @@ Commands (Command.op):
   reset_wall   drop the wall estimate (like `w` in the video window)
   mode         "teleop": the arm follows the leader arm (real.teleop); "auto":
                back to target following (only while started)
-  grid         real.tag_servo's target grid: spacing_mm, radius_mm and/or half
+  grid         legacy.tag_servo's target grid: spacing_mm, radius_mm and/or half
                (grid points each side of the tag), like its window's trackbars
   hover_on     the drone holds itself at the wall (real.wall_hover): rod_servo picks
                the tag nearest the image centre as the reference, now
@@ -73,7 +73,7 @@ from dataclasses import asdict, dataclass
 OPS = ("heartbeat", "start", "stop", "select_at", "select_id", "release", "home", "reset_wall", "mode",
        "grid", "hover_on", "hover_off")
 MODES = ("auto", "teleop")
-# grid fields: (name, type, min, max) -- the ranges of real.tag_servo's trackbars
+# grid fields: (name, type, min, max) -- the ranges of legacy.tag_servo's trackbars
 GRID_FIELDS = (("spacing_mm", float, 1.0, 300.0), ("radius_mm", float, 0.0, 100.0), ("half", int, 0, 8))
 LEADER_JOINTS = 6  # shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll, gripper
 MAX_DATAGRAM = 8192
@@ -94,14 +94,6 @@ class Command:
 
     def to_json(self):
         return json.dumps({k: val for k, val in asdict(self).items() if val is not None})
-
-    @classmethod
-    def from_json(cls, data):
-        """Parse and validate one message. Raises ValueError if it is not a valid command."""
-        msg = parse_message(data)
-        if not isinstance(msg, cls):
-            raise ValueError(f"not a command: {data!r}")
-        return msg
 
 
 @dataclass

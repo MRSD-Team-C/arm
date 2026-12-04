@@ -5,7 +5,7 @@ and LeaderStreamer sends its joint angles to the robot as leader frames at
 ~30 Hz, from a thread of its own so the ground station's video never slows it.
 
 Robot side: TeleopFollower turns the newest leader frame into the follower's
-next joint command, in real.visual_servo's teleop mode. Both arms are
+next joint command, in legacy.visual_servo's teleop mode. Both arms are
 calibrated with each joint's zero at the middle of its range (LeRobot), so a
 leader angle is the follower's target as is. Safety:
 

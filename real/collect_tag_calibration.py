@@ -41,7 +41,7 @@ import numpy as np
 
 from lerobot.robots.so_follower import SO101FollowerConfig
 from real.rod_follower import SO101RodFollower, motor
-from so101.apriltag_grid import (AprilTagDetector, camera_matrix, distorted_to_pinhole, estimate_pose,
+from so101.apriltags import (AprilTagDetector, camera_matrix, distorted_to_pinhole, estimate_pose,
                                  project_points, tag_object_corners)
 from so101.camera_config import start_camera
 from so101.ik import Chain, ROD_TIP_LINK, ROD_URDF

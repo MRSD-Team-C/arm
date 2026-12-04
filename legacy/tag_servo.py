@@ -1,7 +1,7 @@
 """Touch AprilTag grid points perpendicular to the surface, one after another,
 in the order they are clicked.
 
-Two tag36h11 tags on a flat target (so101.apriltag_grid) give the full 6D
+Two tag36h11 tags on a flat target (legacy.apriltag_grid) give the full 6D
 pose of the target: the reference tag's frame holds a grid of contact points,
 and the second tag keeps that frame alive and steadier while the arm hides
 one of them. Through the camera->robot calibration the pose goes to the robot
@@ -38,7 +38,7 @@ Controls (video window):
   trackbars    spacing (locked while targets are queued), radius, grid size
   Esc          back out, step home, quit (SIGTERM does the same)
 
-Remote operation: as real.visual_servo, with --remote taking commands from
+Remote operation: as legacy.visual_servo, with --remote taking commands from
 real.ground_station. A click there queues the grid point under it; the #
 buttons are the queued targets (#n moves target n to the front); RELEASE
 clears the queue (the arm backs out, then goes home after --home-after-s);
@@ -47,8 +47,8 @@ The ground station's sliders set the spacing, radius and grid size like the
 trackbars (spacing locked while targets are queued).
 
     conda activate lerobot
-    python -m real.tag_servo                  # local window
-    python -m real.tag_servo --remote udp:5005 --video-out raw:5600 --display none
+    python -m legacy.tag_servo                  # local window
+    python -m legacy.tag_servo --remote udp:5005 --video-out raw:5600 --display none
 """
 
 import argparse
@@ -56,6 +56,7 @@ import math
 import multiprocessing
 import os
 import signal
+import sys
 import time
 from concurrent.futures import Future, ProcessPoolExecutor
 from dataclasses import dataclass
@@ -63,9 +64,10 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from so101.apriltag_grid import (PAIR_PATH, AprilTagDetector, TagPairLocalizer,
+from legacy.apriltag_grid import (PAIR_PATH, AprilTagDetector, TagPairLocalizer,
                                  _no_pose_message, _text, build_grid, draw_grid, draw_tags,
                                  load_calibration, nearest_point, start_color_pipeline)
+from so101.board import PoseFilter, TagFrame, _orthonormal, _rot_angle
 from so101.camera_config import COLOR_MODE
 from so101.ik import Chain, ik, ik_approach
 from so101.wall_collision import (ArmCollisionModel, Wall, densify, plan_contact, plan_line,
@@ -133,66 +135,6 @@ class TargetQueue:
 
 
 # ------------------------------------------------------------- tag pose
-
-
-@dataclass
-class TagFrame:
-    """Reference-tag frame in the robot base frame: x_base = R @ x_tag + t."""
-    R: np.ndarray
-    t: np.ndarray
-
-    @property
-    def normal(self):
-        """Surface normal, out of the printed face (toward the camera)."""
-        return self.R[:, 2]
-
-    def point(self, i, j, spacing_m):
-        return self.R @ np.array([i * spacing_m, j * spacing_m, 0.0]) + self.t
-
-
-def _rot_angle(Ra, Rb):
-    return math.acos(float(np.clip((np.trace(Ra.T @ Rb) - 1.0) / 2.0, -1.0, 1.0)))
-
-
-def _orthonormal(M):
-    U, _, Vt = np.linalg.svd(M)
-    R = U @ Vt
-    if np.linalg.det(R) < 0:
-        U[:, -1] *= -1
-        R = U @ Vt
-    return R
-
-
-class PoseFilter:
-    """EMA on the tag frame (position, and rotation re-orthonormalized), with
-    single-frame outliers rejected: a pose that jumps more than max_jump_m /
-    max_jump_deg is ignored until it has persisted for accept_frames."""
-
-    def __init__(self, smoothing=0.3, max_jump_m=0.05, max_jump_deg=20.0, accept_frames=5):
-        self.alpha = smoothing
-        self.max_jump_m, self.max_jump = max_jump_m, math.radians(max_jump_deg)
-        self.accept_frames = accept_frames
-        self.frame = None
-        self._jumps = 0
-
-    def reset(self):
-        self.frame, self._jumps = None, 0
-
-    def update(self, R, t):
-        if self.frame is None:
-            self.frame = TagFrame(np.array(R, float), np.array(t, float))
-            return self.frame
-        f = self.frame
-        if (np.linalg.norm(t - f.t) > self.max_jump_m or _rot_angle(f.R, R) > self.max_jump):
-            self._jumps += 1
-            if self._jumps < self.accept_frames:
-                return f
-            self.frame, self._jumps = TagFrame(np.array(R, float), np.array(t, float)), 0
-            return self.frame
-        self._jumps = 0
-        a = self.alpha
-        self.frame = TagFrame(_orthonormal((1 - a) * f.R + a * R), (1 - a) * f.t + a * t)
-        return self.frame
 
 
 # ------------------------------------------------------------- sequencer
@@ -559,7 +501,7 @@ def main():
     from real.remote_link import open_command_link
     from real.teleop import GRIP_CAP, GRIP_STEP, TeleopFollower
     from real.video_stream import MjpegServer, RawFrameServer
-    from real.visual_servo import CALIB_PATH, HEAVY_JOINTS_PID, PORT, ROBOT_ID
+    from legacy.visual_servo import CALIB_PATH, HEAVY_JOINTS_PID, PORT, ROBOT_ID
 
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     g = p.add_argument_group("target")
@@ -618,7 +560,7 @@ def main():
         p.error("--ref-id and --aux-id must differ")
     calib = load_calibration(CALIB_PATH)
     if calib is None:
-        raise SystemExit(f"no camera->robot calibration at {CALIB_PATH}; run real.calibrate_transform")
+        raise SystemExit(f"no camera->robot calibration at {CALIB_PATH}; run legacy.calibrate_transform")
     Rc, tc = calib
 
     link = open_command_link(args.remote, args.link_timeout_s) if args.remote else None

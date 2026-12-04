@@ -6,8 +6,8 @@ so101/ik.py) and drives the simulated arm's position actuators in real time.
 
 Requires: pip install mujoco flask
 
-    python -m sim.web_ik_control
-    python -m sim.web_ik_control --scene inverted   # arm mounted overhead, hanging down
+    python -m legacy.web_ik_control
+    python -m legacy.web_ik_control --scene inverted   # arm mounted overhead, hanging down
     -> open http://127.0.0.1:5000 in a browser, MuJoCo viewer opens separately
 
 X/Y/Z/orientation sliders are always in the arm's own base frame, so the same
@@ -29,7 +29,7 @@ from flask import Flask, jsonify, request
 
 from so101.ik import Chain, rpy_to_matrix, ik
 
-MODELS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")
+MODELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")   # legacy/models: the MuJoCo scenes
 SCENES = {
     "table": os.path.join(MODELS, "scene.xml"),
     "inverted": os.path.join(MODELS, "scene_inverted.xml"),

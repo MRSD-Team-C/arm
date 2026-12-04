@@ -1,15 +1,18 @@
 __pycache__/
 *.pyc
 .venv/
+.ruff_cache/
 
-# Per-setup calibration outputs (regenerate on each machine)
-calibration/calibration_points.json
-calibration/camera_robot_calibration.json
-calibration/home_pose.json
+# Per-setup calibration outputs (regenerate on each machine). Tracked on purpose:
+# home_pose.json (the rod arm's home), the tag-board calibration, and the old
+# gripper arm's calibration_points.json / camera_robot_calibration.json.
 calibration/tag_pair.json
 calibration/grid_waypoints.json
 calibration/home_pose.json.bak
 calibration/tag_calibration_points.json.bak*
 
-# tools/monitor_jetson.py recordings
+# tools/realsense_viewer.py snapshots (s key)
+captures/
+
+# run logs: plan logs, hover logs, ground station recordings, tools/monitor_jetson.py
 logs/

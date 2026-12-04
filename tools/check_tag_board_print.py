@@ -27,7 +27,7 @@ import os
 import numpy as np
 import pyrealsense2 as rs
 
-from so101.apriltag_grid import AprilTagDetector, camera_matrix, distorted_to_pinhole
+from so101.apriltags import AprilTagDetector, camera_matrix, distorted_to_pinhole
 from so101.board import tag_corners
 from so101.camera_config import CAMERA_SERIAL, COLOR_MODE, set_color_exposure
 

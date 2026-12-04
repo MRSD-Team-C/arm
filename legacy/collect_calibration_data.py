@@ -16,7 +16,7 @@ Controls:
   q / Esc     quit and save
 
     conda activate lerobot
-    python -m real.collect_calibration_data
+    python -m legacy.collect_calibration_data
 """
 
 import json
@@ -29,7 +29,7 @@ import numpy as np
 from so101.camera_config import DETECTOR_KWARGS, start_camera
 from so101.ik import Chain
 from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
-from so101.red_circle_detector import RedCircleDetector, draw
+from legacy.red_circle_detector import RedCircleDetector, draw
 
 PORT = "/dev/ttyACM0"
 ROBOT_ID = "my_awesome_follower_arm"

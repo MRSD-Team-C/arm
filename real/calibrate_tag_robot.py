@@ -39,7 +39,6 @@ import os
 
 import numpy as np
 
-from real.calibrate_transform import kabsch
 from so101.ik import Chain, ROD_TIP_LINK, ROD_URDF, axis_angle_to_matrix
 
 CALIB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "calibration")
@@ -50,8 +49,20 @@ NAMES = ["rx", "ry", "rz", "tx", "ty", "tz", "log_k", "dD", "dL", "dB", "dA", "d
 GROUPS = {"cam": range(0, 6), "scale": [6], "kin": range(7, 14), "len": [7, 8], "zero": [9, 10],
           "arm": [11, 12, 13]}
 B, A = 4, 5   # wrist_roll, rod_tilt in the chain's joint order
-ARM = [1, 2, 3]   # shoulder_lift, elbow_flex, wrist_flex
 OFFSET_JOINTS = [(1, 11), (2, 12), (3, 13), (B, 9), (A, 10)]   # (chain joint, parameter)
+
+
+def kabsch(A, B):
+    """Least-squares rigid transform (R, t) such that B ~= (R @ A.T).T + t."""
+    centroid_A = A.mean(axis=0)
+    centroid_B = B.mean(axis=0)
+    A0, B0 = A - centroid_A, B - centroid_B
+    H = A0.T @ B0
+    U, _, Vt = np.linalg.svd(H)
+    d = np.sign(np.linalg.det(Vt.T @ U.T))
+    R = Vt.T @ np.diag([1.0, 1.0, d]) @ U.T
+    t = centroid_B - R @ centroid_A
+    return R, t
 
 
 def rotvec(w):

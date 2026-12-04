@@ -46,7 +46,6 @@ class HoverLink:
         self.status = None         # wall_hover's newest answer
         self.t_status = None
         self.t_engage = None
-        self.seen_active = False   # wall_hover took this session over (left "off" for it)
         self.ended = None          # (why, time) the last session ended, for the ground station
         self.tag_cam = None        # this frame's reference point (camera frame), for the overlay
 
@@ -61,7 +60,7 @@ class HoverLink:
         c = np.array([w / 2.0, h / 2.0])
         d = min(board, key=lambda d: float(np.linalg.norm(d.corners.mean(axis=0) - c)))
         self.session += 1
-        self.engage, self.seen_active, self.ended = True, False, None
+        self.engage, self.ended = True, None
         self.ref = dict(tag_id=d.id, x=corners[d.id].mean(axis=0), cam=None)   # x: tag centre, board frame
         self.t_engage = time.time()
         self.log(f"HOVER: session {self.session}, holding tag #{d.id} where it is now")
@@ -116,9 +115,7 @@ class HoverLink:
         if not self.engage:
             return
         if st is not None and st.get("session") == self.session:
-            if st.get("state") != "off":
-                self.seen_active = True
-            elif st.get("reason"):   # refused, or a failsafe / the pilot ended it
+            if st.get("state") == "off" and st.get("reason"):   # refused, or a failsafe / the pilot ended it
                 self.stop(f"wall_hover: {st['reason']}")
         elif self.t_status is None or now - self.t_status > STATUS_TIMEOUT_S:
             if now - self.t_engage > STATUS_TIMEOUT_S:

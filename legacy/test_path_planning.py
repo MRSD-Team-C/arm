@@ -5,9 +5,9 @@ SO-101's closed gripper to reach it.
 
 Requires: pip install mujoco (>= 2.3 for mujoco.viewer)
 
-    python -m sim.test_path_planning                  # one trial, viewer
-    python -m sim.test_path_planning --trials 5        # repeat with fresh random points
-    python -m sim.test_path_planning --no-viewer       # headless pass/fail
+    python -m legacy.test_path_planning                  # one trial, viewer
+    python -m legacy.test_path_planning --trials 5        # repeat with fresh random points
+    python -m legacy.test_path_planning --no-viewer       # headless pass/fail
 """
 
 import argparse
@@ -19,9 +19,9 @@ import mujoco.viewer
 import numpy as np
 
 from so101.ik import Chain
-from so101.path_planning import plan_touch
+from legacy.path_planning import plan_touch
 
-MODELS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")
+MODELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")   # legacy/models: the MuJoCo scenes
 SCENE = os.path.join(MODELS, "scene_inverted.xml")
 
 # Compact "folded" reference pose -- same constant as web_ik_control.py's

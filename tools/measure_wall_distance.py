@@ -47,7 +47,7 @@ def main():
 
     import pyrealsense2 as rs
 
-    from so101.apriltag_grid import AprilTagDetector, camera_matrix
+    from so101.apriltags import AprilTagDetector, camera_matrix
     from so101.board import board_pose, tag_corners, tags_center
     from so101.camera_config import start_camera
     from so101.wall_collision import WallTracker, depth_to_points

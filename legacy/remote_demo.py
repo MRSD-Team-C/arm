@@ -1,4 +1,4 @@
-"""Arm-free stand-in for real.visual_servo's remote mode, for testing the
+"""Arm-free stand-in for legacy.visual_servo's remote mode, for testing the
 ground link (video down, commands up) before the Jetson and arm are on it.
 
 Runs the same detection -> CircleTracker -> ManualSelector -> remote_link
@@ -9,8 +9,8 @@ A millisecond clock is drawn in the corner: photograph this screen and the
 ground station's together to read the end-to-end video latency.
 
     # stand-in computer (its HDMI output goes to the video link, e.g. Herelink)
-    python -m real.remote_demo --remote udp:5005 --fullscreen
-    python -m real.remote_demo --remote udp:5005 --source realsense --fullscreen
+    python -m legacy.remote_demo --remote udp:5005 --fullscreen
+    python -m legacy.remote_demo --remote udp:5005 --source realsense --fullscreen
 
     # ground station
     python -m real.ground_station --video rtsp://192.168.42.129:8554/fpv_stream --link udp:<stand-in-ip>:5005
@@ -26,9 +26,9 @@ import time
 import cv2
 import numpy as np
 
-from so101.red_circle_detector import CircleTracker, RedCircleDetector
+from legacy.red_circle_detector import CircleTracker, RedCircleDetector
 from real.remote_link import open_command_link
-from real.servo_target import ManualSelector, visible_ids
+from legacy.servo_target import ManualSelector, visible_ids
 from real.video_stream import MjpegServer
 
 WIN = "Remote demo"

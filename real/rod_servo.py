@@ -93,10 +93,10 @@ torque stays on: the arm holds. A crash or a hang of this process is
 real.arm_guard's: run under it, this sends it a heartbeat every tick, and it
 brings the arm home when they stop.
 
-Remote operation (--remote, real.ground_station), as real.visual_servo: start;
+Remote operation (--remote, real.ground_station), as legacy.visual_servo: start;
 stop (release + home now); release; reset wall; a click on the video picks the
 target under it. --mavlink, --video-out and --stream-port as in
-real.visual_servo.
+legacy.visual_servo.
 
 Teleop (ground station TELEOP, with its --leader-port; only while started): the
 target is released (backing out of a contact first), then the arm follows the
@@ -442,7 +442,6 @@ class RodSequencer:
         self.after = "idle"         # where a back-out ends: "idle" or "home"
         self.go_home = False
         self.reached = False
-        self.angle_deg = None       # rod axis off the normal, planned
         self.plan_s = []            # how long finished plans took (s), for --perf-s; the caller clears it
         self._t_plan = None
         self._t_follow = -math.inf  # last follow plan (at most one per FOLLOW_PERIOD_S)
@@ -623,7 +622,7 @@ class RodSequencer:
                 self.state, self.path, self.target = "idle", None, None
             return self.cmd
         self.failure = None
-        self.target, self.point, self.n, self.angle_deg = target, point, n, plan["angle_deg"]
+        self.target, self.point, self.n = target, point, n
         self.q_contact, self.q_pre = plan["q_contact"], plan["q_pre"]
         self._start("transit", way, self.p.step_rad)
         self.at_home, self.last_active = False, now
@@ -682,10 +681,10 @@ class RodSequencer:
                     or np.max(np.abs(q - q0)) > math.radians(RETARGET_MAX_JOINT_DEG)):
                 return None
             poses.append((q, angle))
-        (q_c, angle), (q_pre, _) = poses
+        (q_c, _), (q_pre, _) = poses
         if self.model.violation(q_c) > 0 or not self.model.check_path([self.cmd, q_pre]):
             return None
-        self.q_contact, self.q_pre, self.angle_deg = q_c, q_pre, math.degrees(angle)
+        self.q_contact, self.q_pre = q_c, q_pre
         return [self.cmd, q_pre]
 
     def _follow_path(self, point, n):
@@ -815,7 +814,7 @@ class RodSequencer:
                         self.state, self.path, self.target = "idle", None, None
                         return cmd
                     self._drop_plan()   # in from here after all
-                    self.point, self.n, self.angle_deg, self.reached = point, n, line["angle_deg"], False
+                    self.point, self.n, self.reached = point, n, False
                     self._start("contact", line["waypoints"], self.p.line_step_rad)
                 return cmd
 
@@ -843,7 +842,7 @@ class RodSequencer:
                     if line is None:
                         self._back_out("idle", f"#{target.n}: can't follow along the wall from here")
                         return self._advance(q)
-                    self.point, self.n, self.angle_deg = point, n, line["angle_deg"]
+                    self.point, self.n = point, n
                     self._start("contact", line["waypoints"], self.p.line_step_rad)
             # board hidden (maybe by the arm itself): finish onto the last known point
             cmd = self._advance(q)
@@ -944,7 +943,7 @@ def draw_overlay(img, intr, calib, chain, q, dets, corners, pose, board, circle_
                  frame, tag_frame, facing_away, fps, local, windows=()):
     """frame: the board on the depth wall (what the arm uses); tag_frame: from the tags alone;
     windows: where the tags were searched (TagWindows), drawn on the local view only."""
-    from so101.apriltag_grid import project_points
+    from so101.apriltags import project_points
 
     def text(s, y, color):
         cv2.putText(img, s, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4, cv2.LINE_AA)
@@ -1004,7 +1003,7 @@ def draw_overlay(img, intr, calib, chain, q, dets, corners, pose, board, circle_
 def draw_hover(img, intr, hover, now):
     """The drone's hover reference on the video: a cyan cross where the reference tag's centre was
     at the click (where the drone holds it), a circle where it is now, and a line with the state."""
-    from so101.apriltag_grid import project_points
+    from so101.apriltags import project_points
 
     if hover is None or hover.ref is None or not hover.engage or hover.ref["cam"] is None:
         return
@@ -1120,7 +1119,7 @@ class TagWindows:
     def detect(self, detector, img, intr, focus=None):
         """The tags in img (TagPose, ids and corners only). focus: a board point (the
         target) whose tags are searched first."""
-        from so101.apriltag_grid import project_points
+        from so101.apriltags import project_points
 
         h, w = img.shape[:2]
         self.windows = []
@@ -1276,9 +1275,9 @@ def main():
     from real.teleop import TeleopFollower
     from real.rod_common import make_robot, start_robot
     from real.rod_follower import action, motor, read_q
-    from real.tag_servo import PoseFilter
+    from so101.board import PoseFilter
     from real.video_stream import H264UdpStreamer, MjpegServer, RawFrameServer
-    from so101.apriltag_grid import AprilTagDetector, camera_matrix, project_points
+    from so101.apriltags import AprilTagDetector, camera_matrix, project_points
     from so101.board import board_pose, tag_corners, tags_center
     from real.hover_link import HoverLink
     from so101.camera_config import COLOR_EXPOSURE, COLOR_GAIN, RealSenseCamera
@@ -1911,7 +1910,7 @@ def _windows_self_test():
     and that the windows cover a small part of the image."""
     import pyrealsense2 as rs
 
-    from so101.apriltag_grid import AprilTagDetector, camera_matrix
+    from so101.apriltags import AprilTagDetector, camera_matrix
     from so101.board import board_pose, tag_corners
 
     board = json.load(open(WALL_BOARD_PATH))

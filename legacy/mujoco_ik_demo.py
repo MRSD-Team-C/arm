@@ -2,10 +2,10 @@
 
 Requires: pip install mujoco
 
-    python -m sim.mujoco_ik_demo                     # viewer, default target
-    python -m sim.mujoco_ik_demo 0.20 0.05 0.15       # viewer, custom target (x y z, metres, base frame)
-    python -m sim.mujoco_ik_demo 0.20 0.05 0.15 --no-viewer
-    python -m sim.mujoco_ik_demo 0.20 0.05 0.15 --scene inverted   # arm hanging from an overhead mount
+    python -m legacy.mujoco_ik_demo                     # viewer, default target
+    python -m legacy.mujoco_ik_demo 0.20 0.05 0.15       # viewer, custom target (x y z, metres, base frame)
+    python -m legacy.mujoco_ik_demo 0.20 0.05 0.15 --no-viewer
+    python -m legacy.mujoco_ik_demo 0.20 0.05 0.15 --scene inverted   # arm hanging from an overhead mount
 
 The x/y/z target is always in the arm's own base frame, so the same IK
 solution applies regardless of which scene (table-mounted or inverted) is
@@ -26,7 +26,7 @@ import numpy as np
 
 from so101.ik import Chain, JOINT_NAMES, ik
 
-MODELS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")
+MODELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")   # legacy/models: the MuJoCo scenes
 SCENES = {
     "table": os.path.join(MODELS, "scene.xml"),
     "inverted": os.path.join(MODELS, "scene_inverted.xml"),

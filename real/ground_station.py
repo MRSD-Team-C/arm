@@ -1,4 +1,4 @@
-"""Ground station for real.visual_servo's remote mode: watch the robot's
+"""Ground station for legacy.visual_servo's remote mode: watch the robot's
 annotated camera video and pick the circle the arm should follow by clicking it.
 
 Runs on the operator's computer; needs only OpenCV + numpy (no RealSense, and

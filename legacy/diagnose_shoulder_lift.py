@@ -7,7 +7,7 @@ Only runs a fixed, small number of steps regardless of outcome, so it can't
 grind a genuinely stalled motor indefinitely.
 
     conda activate lerobot
-    python -m tools.diagnose_shoulder_lift
+    python -m legacy.diagnose_shoulder_lift
 """
 
 import time

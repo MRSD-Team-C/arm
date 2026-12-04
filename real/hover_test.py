@@ -43,7 +43,7 @@ import numpy as np
 from real.collect_tag_calibration import BOARD_PATH, board_pose, mean_rotation, tag_corners
 from real.rod_common import CALIB_PATH, PORT, Calibration, PlanError, make_robot, plan_contact, start_robot
 from real.rod_follower import action, motor, read_q
-from so101.apriltag_grid import AprilTagDetector, camera_matrix, project_points
+from so101.apriltags import AprilTagDetector, camera_matrix, project_points
 from so101.camera_config import start_camera
 from so101.ik import ROD_Q_REST
 from so101.wall_collision import ArmCollisionModel, Wall, densify, plan_line

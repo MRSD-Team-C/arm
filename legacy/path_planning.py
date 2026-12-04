@@ -4,7 +4,7 @@ Built entirely on so101.ik.Chain/ik -- no MuJoCo dependency, same convention
 as so101/ik.py. See test_path_planning.py for the MuJoCo scene, random
 target generation, and execution of the planned trajectory.
 
-    python -m so101.path_planning     # run the self-test
+    python -m legacy.path_planning     # run the self-test
 """
 
 import sys

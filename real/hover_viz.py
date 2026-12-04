@@ -80,10 +80,6 @@ def _txt_w(s, scale=0.55, thick=1):
     return cv2.getTextSize(s, FONT, scale, thick)[0][0]
 
 
-def _ok(x):
-    return x is not None and all(v is not None and math.isfinite(v) for v in x)
-
-
 # ------------------------------------------------------------ sources
 
 

@@ -25,7 +25,6 @@ group, resident RAM per group (MiB), rod_servo's loop rate (fps). Arm events
 
 import argparse
 import csv
-import glob
 import os
 import re
 import subprocess

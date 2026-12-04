@@ -3,9 +3,9 @@
 ## 1. Start the arm (on the Jetson)
 
 ```
-ssh teamc@192.168.144.20
+ssh jetson                  # ~/.ssh/config: Host jetson, HostName 192.168.144.20, User <the Jetson's login>
 cd ~/arm
-git checkout hover-dry-run && git pull
+git checkout main && git pull
 HOVER_MAVLINK_URL=none docker compose build servo
 HOVER_MAVLINK_URL=none docker compose run -d --name arm-servo --rm servo
 docker logs -f arm-servo

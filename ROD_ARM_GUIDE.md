@@ -2,8 +2,9 @@
 
 Short how-to for the SO-101 with the rod end effector (servo A + straight rod,
 `models/so101_rod.urdf`), the D435 and the printed tag board. Design notes and
-history are in [WRIST_ROD_NOTES.md](WRIST_ROD_NOTES.md); the older scripts and the
-Jetson deployment are in [README.md](README.md).
+history are in [WRIST_ROD_NOTES.md](WRIST_ROD_NOTES.md); running it on the Jetson
+from the laptop over Herelink (with the drone hover) is in [JETSON_RUN.md](JETSON_RUN.md);
+the older scripts and the deployment details are in [README.md](README.md).
 
 ```bash
 conda activate lerobot     # every command below
@@ -16,7 +17,7 @@ conda activate lerobot     # every command below
 | Motor calibration file | lerobot loads `~/.cache/huggingface/lerobot/calibration/robots/so_follower/my_awesome_follower_arm.json`; `calibration/lerobot/` is the backup. Keep them identical, or `connect()` writes the stale one back to the servos. Never rerun the full lerobot calibrate (joints 1-4 would stop matching the URDF). |
 | Rod length | `L` = servo A's axis to the rod's face, in `models/so101_rod.urdf` (`rod_tip_joint` origin z, and the `rod_link` cylinder). Now **75 mm**. Change it there first if the rod changes, then recalibrate. |
 | Home pose | Torque off, pose the arm by hand clear of everything, wrist_roll near -90 deg: `python -m real.save_home_pose`. Redo after remounting the arm. |
-| Target wall | `calibration/wall_board.pdf` (`python -m tools.make_tag_board --wall`): 4 Tabloid pages (US 11 x 17 in, landscape), glued TL TR / BL BR (863.6 x 558.8 mm; each page shows its name and which side is up). Each sheet: four 50 mm tags (ids 10-25) at its quarter points, a 215.9 x 139.7 mm grid that runs on across the seams, and one 140 mm circle (C1-C4) between them, filled light blue to be seen from afar (light gray in black and white), with a white 10 mm face ring at its center. Larger than the camera's view, so tags stay in it while the drone moves. The visual servo (`rod_servo`, `measure_wall_distance`) works on this wall only. Print on Tabloid at 100 % ("actual size", no fit-to-page); check on each sheet the 100 mm bar, the 50 mm tags and the tag's black edge 82.95 mm from the left/right paper edge, 44.85 mm from the top/bottom (`python -m tools.check_tag_board_print` reads the tag size from the camera). If they differ, `python -m tools.make_tag_board --wall --measured-tag-mm <tag> --measured-bar-mm <bar>` (rewrites only `wall_board.json`; each sheet scaled about its center). **Gluing**: align the printed marks, not the paper edges (a printer may shift its content by a millimeter or two): the four quarter rings at the seam cross make two whole rings, and at each seam's outer end the two half circles make one circle with a straight line through it. Let the paper overlap or gap where the marks ask for it. Flat on a flat wall. No recalibration: k is the camera's. |
+| Target wall | `calibration/wall_board.pdf` (`python -m tools.make_tag_board --wall`): 4 Tabloid pages (US 11 x 17 in, landscape), glued TL TR / BL BR (863.6 x 558.8 mm; each page shows its name and which side is up). Each sheet: four 50 mm tags (ids 10-25) at its quarter points, a 215.9 x 139.7 mm grid that runs on across the seams, and one 140 mm circle (C1-C4) between them, filled light blue to be seen from afar (light gray in black and white), with a white 10 mm face ring at its center. Larger than the camera's view, so tags stay in it while the drone moves. The visual servo (`rod_servo`, `tools.measure_wall_distance`) works on this wall only. Print on Tabloid at 100 % ("actual size", no fit-to-page); check on each sheet the 100 mm bar, the 50 mm tags and the tag's black edge 82.95 mm from the left/right paper edge, 44.85 mm from the top/bottom (`python -m tools.check_tag_board_print` reads the tag size from the camera). If they differ, `python -m tools.make_tag_board --wall --measured-tag-mm <tag> --measured-bar-mm <bar>` (rewrites only `wall_board.json`; each sheet scaled about its center). **Gluing**: align the printed marks, not the paper edges (a printer may shift its content by a millimeter or two): the four quarter rings at the seam cross make two whole rings, and at each seam's outer end the two half circles make one circle with a straight line through it. Let the paper overlap or gap where the marks ask for it. Flat on a flat wall. No recalibration: k is the camera's. |
 | Calibration board | `calibration/target_board.pdf` (`python -m tools.make_tag_board --target`): the A4 board for calibration only -- `collect_tag_calibration` and its check `hover_test` use it: two 40 mm tags 130 mm apart on the top row; below them 2 rows of 5 circles (i = -1..3, j = -1, -2), 60 mm grid, 40 mm across with the 10 mm face ring. Glue it flat to something rigid (glass, acrylic, aluminium). The current print is at 0.94: 37.6 mm tags (`--target --measured-tag-mm 37.6 --measured-bar-mm 94`). |
 | Camera | D435 on a USB 3 port (USB 2 can't run the color + depth modes). `rod_servo` uses the camera's auto exposure by default (`so101/camera_config.py`); a fixed short one fights motion blur, e.g. 0.5 ms (`ARM_COLOR_EXPOSURE=5`) with gain 128 -- too dark in places (mean gray 37-40) on 2026-11-10 ( units 0.1 ms, checked: 500 drops the camera to 20 fps). In good indoor light 5 ms (`50`) gave a mean gray of 94 at 30 fps (auto exposure: 113); 0.5 ms is ten times darker before the gain. Tune it where you fly: `python -m tools.realsense_viewer --width 1280 --height 720 --exposure 50 --gain 128` (sharp tags while moving, mean gray above ~40), then set `ARM_COLOR_EXPOSURE` / `ARM_COLOR_GAIN` (passed through by `compose.yaml`; `auto` for auto exposure). The calibration scripts keep the camera's auto exposure. Geometry is unchanged: no recalibration. |
 
@@ -54,8 +55,9 @@ python -m real.calibrate_tag_robot --fix len --no-save --exclude 25 49   # try l
 - `--exclude` takes the indices of the fit table's `#` column (0-based, as in the
   file). A capture far above the rest (tens of mm, flagged `<--`) usually had the
   wrong circle clicked.
-- Expect position rms ~4-6 mm, LOO ~5-6 mm, axis ~4-6 deg (2026-11-04, target board,
-  56 captures less #21: 4.3 / 4.6 / 5.6). A capture that saw one tag only is the usual outlier.
+- Expect position rms ~4-5 mm, LOO ~4-5 mm, axis ~4 deg (2026-11-15, target board,
+  61 captures less #56: 4.22 / 4.46 / 3.70, k 0.9886). A capture that saw one tag
+  only, or with the face not flush, is the usual outlier.
 
 **Check**:
 
